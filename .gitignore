@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+/models/
+/runs/
+target/
+*.egg-info/
+*.sqlite3
+*.aew
+*.pt

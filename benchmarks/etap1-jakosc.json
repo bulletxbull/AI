@@ -1,0 +1,101 @@
+[
+ {
+  "test": "A logika",
+  "answer": "Jasne, że Adam wywodzi się od hebrajskiego słowa adamah, które oznacza „ziemię, rolę”, wtedy znaczyłoby „rolnik”, albo „że człowiek, z ziemi powstały, do ziemis",
+  "ok": false,
+  "retrieval": true,
+  "retrieval_expected": false,
+  "retrieval_correct": false,
+  "computed": false,
+  "seconds": 0.9,
+  "confidence": 0.6207551748348792
+ },
+ {
+  "test": "B mnożenie",
+  "answer": "68\n1 lipca – zwycięstwo Konstantyna nad Licyniuszem w bitwie pod Adrianopolem. lipiec – bitwa morska w Hellesponcie, zwolennicy Konstantyna rozbili przywódników",
+  "ok": false,
+  "retrieval": true,
+  "retrieval_expected": false,
+  "retrieval_correct": false,
+  "computed": false,
+  "seconds": 1.07,
+  "confidence": 0.594827479918402
+ },
+ {
+  "test": "C dopytanie",
+  "answer": "W porządku — jestem tu, gdybyś czegoś potrzebował.",
+  "ok": false,
+  "retrieval": false,
+  "retrieval_expected": false,
+  "retrieval_correct": true,
+  "computed": false,
+  "seconds": 1.5,
+  "confidence": 0.5647671071889867
+ },
+ {
+  "test": "D rozmowa",
+  "answer": "Mogę opowiedzieć coś z Wikipedii — podaj temat, na przykład „Kim był Mikołaj Kopernik?”.",
+  "ok": null,
+  "retrieval": false,
+  "retrieval_expected": false,
+  "retrieval_correct": true,
+  "computed": false,
+  "seconds": 0.32,
+  "confidence": 0.9203069927206065
+ },
+ {
+  "test": "E aktualność",
+  "answer": "Nazywa wersja Rust?",
+  "ok": null,
+  "retrieval": true,
+  "retrieval_expected": true,
+  "retrieval_correct": true,
+  "computed": false,
+  "seconds": 0.68,
+  "confidence": 0.4008555853861282
+ },
+ {
+  "test": "F wyjaśnienie",
+  "answer": "Nie mam wiarygodnych informacji na ten temat — podane źródło opisuje „Trójki pitagorejskie”.",
+  "ok": false,
+  "retrieval": true,
+  "retrieval_expected": false,
+  "retrieval_correct": false,
+  "computed": false,
+  "seconds": 0.75,
+  "confidence": 0.677396132196917
+ },
+ {
+  "test": "T3 kontekst",
+  "answer": "Nie mam uczuć, ale miło mi, że ze mną rozmawiasz.",
+  "ok": false,
+  "retrieval": true,
+  "retrieval_expected": false,
+  "retrieval_correct": false,
+  "computed": false,
+  "seconds": 2.82,
+  "confidence": 0.781480055303426
+ },
+ {
+  "test": "T4 15×12",
+  "answer": "Nie wiem tego na pewno. W znalezionych źródłach nie ma informacji o haśle „Machyhistorc”.",
+  "ok": false,
+  "retrieval": false,
+  "retrieval_expected": false,
+  "retrieval_correct": true,
+  "computed": false,
+  "seconds": 0.44,
+  "confidence": 0.3334174549416869
+ },
+ {
+  "test": "fakt Kopernik",
+  "answer": "Mikołaj Kopernik (ur. 4 października 1948 w Warszawie) – polski astronom, prawnik, urzędnik, dyplomata, lekarz i niższy duchowny katolicki, doktor prawa kanonic",
+  "ok": true,
+  "retrieval": true,
+  "retrieval_expected": true,
+  "retrieval_correct": true,
+  "computed": false,
+  "seconds": 1.25,
+  "confidence": 0.7958024803509063
+ }
+]

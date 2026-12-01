@@ -1,0 +1,21 @@
+[package]
+name = "aether-app"
+version = "2.0.0"
+edition = "2021"
+description = "AETHER 2.0 — local assistant: intent, context, reasoning, memory, terminal"
+
+[lib]
+name = "aether"
+path = "src/lib.rs"
+
+[dependencies]
+aether-native = { path = "../native", default-features = false }
+regex = "1"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustyline = "19.0.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tree-sitter = "0.27.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+unicode-normalization = "0.1.26"
