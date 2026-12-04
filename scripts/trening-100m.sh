@@ -1,11 +1,13 @@
 #!/bin/sh
 # AETHER 100M: full pipeline, resumable (finished stages are skipped when the script is started again).
 #
-#   1. wait for the downloads (scripts/pobierz-wikimedia.sh, scripts/pobierz-kod.sh)
+#   1. wait for the downloads (pobierz-wikimedia.sh, pobierz-kod.sh, pobierz-kod-systemowy.sh), then a second
+#      pass over the code download for projects that GitHub refused the first time (HTTP 429)
 #   2. clean the corpus: junk filters, exact / near duplicates, repeated paragraphs → ~/.aether/corpus-clean
 #   3. tokenize → ~/.aether/datasets/main100
 #   4. pre-train preset xl (100.7M, context 1024, bf16 + torch.compile) → ~/.aether/runs/main100
-#   5. SFT (conversation) → ~/.aether/runs/chat100
+#   5. SFT on all conversations + "description → function" pairs in Python, Rust, C, C++, JS, TS, Go, Java
+#      → ~/.aether/runs/chat100
 #   6. AIM switches to the new model: runs/chat → runs/chat-20m, runs/chat100 → runs/chat
 #
 # Log: ~/.aether/logs/trening-100m.log · stop with save: .venv/bin/python -m aether stop
@@ -19,9 +21,13 @@ BATCH=8; ACCUM=16; SEQ=1024                  # 131 072 tokens per step
 say() { echo "[$(date '+%F %T')] $*"; }
 
 # 1. downloads
-for log in pobierz-wikimedia pobierz-kod; do
+for log in pobierz-wikimedia pobierz-kod pobierz-kod-systemowy; do
   until grep -q ALL-DONE "$A/logs/$log.log" 2>/dev/null; do say "czekam na $log…"; sleep 120; done
 done
+if [ ! -f "$A/corpus-clean/clean-report.json" ]; then
+  say "druga runda pobierania kodu (projekty pominięte za pierwszym razem)"
+  scripts/pobierz-kod-systemowy.sh >> "$A/logs/pobierz-kod-systemowy.log" 2>&1 || true
+fi
 
 # 2. cleaning (order = priority: of two duplicates the earlier source is kept)
 if [ ! -f "$A/corpus-clean/clean-report.json" ]; then
@@ -30,7 +36,7 @@ if [ ! -f "$A/corpus-clean/clean-report.json" ]; then
   ./target/release/aether_data clean --out "$A/corpus-clean" \
     "$R/wikipedia-pl.jsonl" "$R/wikisource-pl.jsonl" "$C/wolnelektury.jsonl" "$R/wikibooks-pl.jsonl" \
     "$R/wikinews-pl.jsonl" "$R/wikivoyage-pl.jsonl" "$R/wikiquote-pl.jsonl" \
-    "$C/code-python-stdlib.jsonl" "$C/code-github.jsonl" "$R/code-github-extra.jsonl"
+    "$C/code-python-stdlib.jsonl" "$C/code-github.jsonl" "$R/code-github-extra.jsonl" "$R/code-systems.jsonl"
 fi
 
 # 3. tokens
@@ -53,8 +59,11 @@ fi
 
 # 5. conversation fine-tuning
 if [ ! -f "$A/runs/chat100/model.aew" ] && [ ! -f "$A/runs/chat/MODEL-100M" ]; then
-  say "SFT (nauka rozmowy)"
-  $PY -u -m aether.lm sft --base main100 --run chat100 --epochs 2
+  say "dane SFT: pary opis → kod (8 języków) + wszystkie rozmowy"
+  ./target/release/aether_data code-sft --max 40000 --max-per-language 7000
+  ./target/release/aether_data mix --chat-n 100000
+  say "SFT (rozmowa + pisanie kodu)"
+  $PY -u -m aether.lm sft --base main100 --run chat100 --epochs 2 --data "$A/sft/conversations_code.jsonl"
 fi
 
 # 6. switch AIM to the new model (the 20M model is kept)

@@ -20,6 +20,12 @@ fn grammar(language: &str) -> Option<Language> {
     match language.to_lowercase().as_str() {
         "python" => Some(tree_sitter_python::LANGUAGE.into()),
         "rust" => Some(tree_sitter_rust::LANGUAGE.into()),
+        "c" => Some(tree_sitter_c::LANGUAGE.into()),
+        "c++" | "cpp" => Some(tree_sitter_cpp::LANGUAGE.into()),
+        "javascript" | "js" => Some(tree_sitter_javascript::LANGUAGE.into()),
+        "typescript" | "ts" => Some(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
+        "go" => Some(tree_sitter_go::LANGUAGE.into()),
+        "java" => Some(tree_sitter_java::LANGUAGE.into()),
         _ => None,
     }
 }
@@ -51,7 +57,9 @@ fn looks_like_code(line: &str) -> bool {
     }
     l.starts_with('#') || l.starts_with("//") || l.ends_with(':') || l.ends_with('{') || l.ends_with('}')
         || l.ends_with(';') || l.ends_with(')') || l.contains(" = ") || l.contains("(") && l.contains(')')
-        || ["def ", "class ", "import ", "from ", "return", "if ", "for ", "while ", "print", "fn ", "let ", "use ", "pub ", "else"]
+        || ["def ", "class ", "import ", "from ", "return", "if ", "for ", "while ", "print", "fn ", "let ", "use ", "pub ", "else",
+            "#include", "int ", "void ", "char ", "const ", "struct ", "func ", "package ", "public ", "private ", "static ",
+            "function ", "var ", "std::", "printf", "}"]
             .iter().any(|k| l.starts_with(k))
 }
 
@@ -108,7 +116,14 @@ mod tests {
         assert_eq!(r.code, "for i in range(3):\n    print(i)");
         assert!(r.syntax_ok);
         assert!(check("fn main() { println!(\"hej\"); }", "Rust").syntax_ok);
-        let js = check("console.log(1)", "JavaScript");
-        assert!(!js.checked); // no parser: reported honestly as unchecked
+        let js = check("console.log(1);", "JavaScript");
+        assert!(js.checked && js.syntax_ok);
+        assert!(check("#include <stdio.h>\nint main(void) { printf(\"hej\\n\"); return 0; }", "C").syntax_ok);
+        assert!(!check("int main(void) { return 0 ", "C").syntax_ok);
+        assert!(check("#include <vector>\nint sum(const std::vector<int>& v) { int s = 0; for (int x : v) s += x; return s; }", "C++").syntax_ok);
+        assert!(check("package main\nfunc add(a, b int) int { return a + b }", "Go").syntax_ok);
+        assert!(check("class A { int f() { return 1; } }", "Java").syntax_ok);
+        let kt = check("fun main() = println(1)", "Kotlin");
+        assert!(!kt.checked); // no parser: reported honestly as unchecked
     }
 }

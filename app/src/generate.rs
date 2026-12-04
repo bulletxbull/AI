@@ -211,8 +211,17 @@ impl LmGenerator {
                     "Python" => ("py", "#"),
                     "Rust" => ("rs", "//"),
                     "C++" => ("cpp", "//"),
+                    "C" => ("c", "//"),
                     "JavaScript" => ("js", "//"),
+                    "TypeScript" => ("ts", "//"),
                     "Go" => ("go", "//"),
+                    "Java" => ("java", "//"),
+                    "C#" => ("cs", "//"),
+                    "Kotlin" => ("kt", "//"),
+                    "Swift" => ("swift", "//"),
+                    "Ruby" => ("rb", "#"),
+                    "PHP" => ("php", "//"),
+                    "Zig" => ("zig", "//"),
                     _ => ("txt", "#"),
                 };
                 let slug: String = crate::knowledge::fold(instruction).chars()

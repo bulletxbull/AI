@@ -14,6 +14,7 @@ import json
 import shutil
 import subprocess
 import tarfile
+import urllib.error
 import time
 from pathlib import Path, PurePosixPath
 
@@ -26,6 +27,37 @@ EXTENSIONS = {
     ".py": "Python", ".rs": "Rust", ".c": "C", ".h": "C", ".cc": "C++", ".cpp": "C++", ".hpp": "C++",
     ".js": "JavaScript", ".mjs": "JavaScript", ".ts": "TypeScript", ".go": "Go", ".java": "Java",
     ".sh": "Shell", ".lua": "Lua", ".sql": "SQL", ".toml": "TOML", ".md": "Markdown",
+    ".hh": "C++", ".cxx": "C++", ".hxx": "C++", ".jsx": "JavaScript", ".tsx": "TypeScript", ".cs": "C#",
+    ".kt": "Kotlin", ".swift": "Swift", ".rb": "Ruby", ".php": "PHP", ".zig": "Zig", ".hs": "Haskell",
+    ".scala": "Scala", ".dart": "Dart",
+}
+
+# Copyleft licenses, accepted only when explicitly allowed (fetch_code(..., allow_copyleft=True)).
+# Each file keeps its license, so a copyleft source can always be traced or filtered out later.
+COPYLEFT = {"GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later",
+            "LGPL-2.1", "LGPL-2.1-only", "LGPL-2.1-or-later", "LGPL-3.0", "LGPL-3.0-only", "LGPL-3.0-or-later",
+            "MPL-2.0"}
+
+# Repositories whose license GitHub reports as "Other" (custom exceptions); checked by hand.
+KNOWN_LICENSES = {
+    "torvalds/linux": "GPL-2.0",                       # GPL-2.0 WITH Linux-syscall-note
+    "llvm/llvm-project": "Apache-2.0",                 # Apache-2.0 WITH LLVM-exception
+    "apple/swift": "Apache-2.0",                       # Apache-2.0 WITH Runtime Library Exception
+    "git/git": "GPL-2.0",
+    "FFmpeg/FFmpeg": "LGPL-2.1",
+    "qemu/qemu": "GPL-2.0",
+    "bminor/glibc": "LGPL-2.1",
+    "bminor/binutils-gdb": "GPL-3.0",
+    "GNOME/glib": "LGPL-2.1",
+    "mpv-player/mpv": "GPL-2.0-or-later",
+    "transmission/transmission": "GPL-2.0",
+    "keepassxreboot/keepassxc": "GPL-3.0",
+    "systemd/systemd": "LGPL-2.1",
+    "freebsd/freebsd-src": "BSD-2-Clause",
+    "openbsd/src": "ISC",
+    "python/cpython": "PSF-2.0",
+    "blender/blender": "GPL-2.0-or-later",
+    "libreoffice/core": "MPL-2.0",
 }
 SKIP_DIRS = {"vendor", "vendored", "third_party", "thirdparty", "third-party", "node_modules", "dist", "build",
              ".git", "external", "deps", "_vendor", "site-packages", "fixtures", "testdata", "benchmarks"}
@@ -117,9 +149,11 @@ def _github_repo(repo: str) -> dict:
 
 def repo_license(repo: str) -> str | None:
     """SPDX id from the GitHub API; if GitHub cannot classify it, read the LICENSE file ourselves."""
+    if repo in KNOWN_LICENSES:
+        return KNOWN_LICENSES[repo]
     data = _github_repo(repo)
     spdx = (data.get("license") or {}).get("spdx_id")
-    if spdx in PERMISSIVE:
+    if spdx in PERMISSIVE or spdx in COPYLEFT:
         return spdx
     for name in ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "LICENSE.rst", "COPYRIGHT"):
         try:
@@ -152,7 +186,14 @@ def _clean(text: str) -> str | None:
     return text
 
 
-def fetch_repo(repo: str, license_id: str, seen: set[bytes], f, max_files: int = 20_000) -> dict:
+def _sampled(path: str, fraction: float) -> bool:
+    """Deterministic sample of a huge repository (same files on every run, spread over all directories)."""
+    if fraction >= 1.0:
+        return True
+    return hashlib.blake2b(path.encode(), digest_size=4).digest()[0] < fraction * 256
+
+
+def fetch_repo(repo: str, license_id: str, seen: set[bytes], f, max_files: int = 20_000, fraction: float = 1.0) -> dict:
     stats = {"files": 0, "chars": 0, "skipped": 0}
     with _get(f"https://codeload.github.com/{repo}/tar.gz/HEAD", timeout=300) as resp:
         with tarfile.open(fileobj=resp, mode="r|gz") as tar:
@@ -161,7 +202,7 @@ def fetch_repo(repo: str, license_id: str, seen: set[bytes], f, max_files: int =
                     continue
                 path = PurePosixPath(member.name)
                 lang = _keep(path, member.size)
-                if lang is None:
+                if lang is None or not _sampled(member.name, fraction):
                     continue
                 raw = tar.extractfile(member).read()
                 try:
@@ -184,7 +225,9 @@ def fetch_repo(repo: str, license_id: str, seen: set[bytes], f, max_files: int =
     return stats
 
 
-def fetch_code(out: Path, repos: list[str] | None = None, log=print, max_files: int = 20_000) -> dict:
+def fetch_code(out: Path, repos: list | None = None, log=print, max_files: int = 20_000,
+               allow_copyleft: bool = False) -> dict:
+    """`repos`: names, or (name, sampled fraction of files, max files) for huge projects."""
     """Resumable: repositories already present in `out` are skipped."""
     out.parent.mkdir(parents=True, exist_ok=True)
     done, seen = set(), set()
@@ -195,17 +238,26 @@ def fetch_code(out: Path, repos: list[str] | None = None, log=print, max_files: 
             seen.add(hashlib.blake2b(d["text"].split("\n\n", 1)[1].encode(), digest_size=12).digest())
     total = {"repos": 0, "files": 0, "chars": 0, "skipped_license": [], "errors": []}
     with out.open("a", encoding="utf-8") as f:
-        for repo in repos or DEFAULT_REPOS:
+        for entry in repos or DEFAULT_REPOS:
+            repo, fraction, limit = (entry, 1.0, max_files) if isinstance(entry, str) else entry
             if repo in done:
                 continue
             try:
                 lic = repo_license(repo)
-                if lic not in PERMISSIVE:
+                if lic not in PERMISSIVE and not (allow_copyleft and lic in COPYLEFT):
                     total["skipped_license"].append(f"{repo} ({lic})")
                     log(f"  pominięto {repo}: licencja {lic} nie jest na liście permisywnych")
                     continue
                 t = time.time()
-                s = fetch_repo(repo, lic, seen, f, max_files)
+                for attempt in range(4):  # codeload answers 429 for big tarballs under load: wait and retry
+                    try:
+                        s = fetch_repo(repo, lic, seen, f, limit, fraction)
+                        break
+                    except urllib.error.HTTPError as e:
+                        if e.code != 429 or attempt == 3:
+                            raise
+                        log(f"  {repo}: HTTP 429, ponawiam za {120 * (attempt + 1)} s")
+                        time.sleep(120 * (attempt + 1))
                 f.flush()
             except Exception as e:
                 total["errors"].append(f"{repo}: {type(e).__name__}: {e}")
@@ -216,6 +268,34 @@ def fetch_code(out: Path, repos: list[str] | None = None, log=print, max_files: 
             total["chars"] += s["chars"]
             log(f"  {repo} [{lic}]: {s['files']} plików, {s['chars'] / 1e6:.1f}M znaków, {time.time() - t:.0f}s")
     return total
+
+
+# Third set: big systems projects (C / C++ / kernels / compilers) and more languages, including copyleft
+# (GPL / LGPL / MPL) by the owner's decision. (name, fraction of files sampled, max files)
+SYSTEMS_REPOS = [
+    # kernels, OS, system libraries — C
+    ("torvalds/linux", 0.15, 8000), ("freebsd/freebsd-src", 0.04, 4000), ("openbsd/src", 0.03, 3000),
+    ("bminor/glibc", 0.3, 2500), ("systemd/systemd", 0.5, 2500), ("git/git", 1.0, 2000), ("bminor/binutils-gdb", 0.1, 2500),
+    ("coreutils/coreutils", 1.0, 1500), ("qemu/qemu", 0.25, 2500), ("FFmpeg/FFmpeg", 0.5, 2500),
+    ("GNOME/glib", 0.6, 2000), ("htop-dev/htop", 1.0, 500), ("nginx/nginx", 1.0, 800), ("libsdl-org/SDL", 0.5, 2000),
+    ("wireshark/wireshark", 0.15, 2000), ("mpv-player/mpv", 1.0, 800),
+    ("transmission/transmission", 0.6, 1500), ("keepassxreboot/keepassxc", 0.6, 1200),
+    # compilers, runtimes, databases, engines — C / C++
+    ("llvm/llvm-project", 0.04, 4000), ("python/cpython", 0.3, 2500), ("opencv/opencv", 0.25, 2500),
+    ("godotengine/godot", 0.25, 2500), ("bitcoin/bitcoin", 0.5, 2000), ("protocolbuffers/protobuf", 0.4, 2000),
+    ("grpc/grpc", 0.2, 2000), ("duckdb/duckdb", 0.3, 2500), ("facebook/folly", 0.4, 2000),
+    ("ninja-build/ninja", 1.0, 300), ("Kitware/CMake", 0.25, 2000), ("blender/blender", 0.08, 2500),
+    ("pytorch/pytorch", 0.12, 2500), ("tensorflow/tensorflow", 0.08, 2500), ("libreoffice/core", 0.04, 2500),
+    ("ClickHouse/ClickHouse", 0.1, 2500), ("envoyproxy/envoy", 0.2, 2000), ("qbittorrent/qBittorrent", 0.6, 1200),
+    ("audacity/audacity", 0.3, 2000),
+    # other languages
+    ("dotnet/runtime", 0.04, 3000), ("JetBrains/kotlin", 0.04, 2500), ("apple/swift", 0.1, 2000),
+    ("rails/rails", 0.5, 2500), ("laravel/framework", 0.6, 2000), ("ziglang/zig", 0.3, 2000),
+    ("koalaman/shellcheck", 1.0, 300), ("jgm/pandoc", 0.6, 800), ("scala/scala", 0.3, 2000),
+    ("dart-lang/sdk", 0.04, 2000), ("spring-projects/spring-boot", 0.2, 2000), ("apache/kafka", 0.2, 2000),
+    ("angular/angular", 0.15, 2000), ("microsoft/vscode", 0.15, 2500), ("kubernetes/kubernetes", 0.05, 2500),
+    ("moby/moby", 0.15, 2000), ("electron/electron", 0.4, 1500),
+]
 
 
 def fetch_python_stdlib(out: Path, root: Path | None = None) -> dict:

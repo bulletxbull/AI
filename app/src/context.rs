@@ -125,9 +125,16 @@ static MODIFY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(dodaj|zmień|us
 pub fn detect_language(message: &str) -> Option<String> {
     let m = message.to_lowercase();
     let table = [("python", "Python"), ("rust", "Rust"), ("ruście", "Rust"), ("c++", "C++"), ("cpp", "C++"),
-                 ("javascript", "JavaScript"), ("typescript", "TypeScript"), ("java ", "Java"), ("javie", "Java"),
-                 ("golang", "Go"), (" go ", "Go"), ("bash", "Bash"), ("sql", "SQL"), ("kotlin", "Kotlin"), ("php", "PHP")];
-    table.iter().find(|(k, _)| format!(" {m} ").contains(k)).map(|(_, v)| v.to_string())
+                 ("javascript", "JavaScript"), ("javascripcie", "JavaScript"), ("typescript", "TypeScript"),
+                 ("typescripcie", "TypeScript"), ("java ", "Java"), ("javie", "Java"), ("golang", "Go"), (" go ", "Go"),
+                 ("bash", "Bash"), ("sql", "SQL"), ("kotlin", "Kotlin"), ("php", "PHP"), ("c#", "C#"), ("swift", "Swift"),
+                 ("ruby", "Ruby"), ("zig", "Zig"), ("haskell", "Haskell"), ("scal", "Scala")];
+    let padded = format!(" {m} ");
+    if let Some((_, v)) = table.iter().find(|(k, _)| padded.contains(k)) {
+        return Some(v.to_string());
+    }
+    // plain C: the word "c" on its own ("w C", "w języku C", "do C")
+    m.split(|ch: char| !(ch.is_alphanumeric() || ch == '+' || ch == '#')).any(|w| w == "c").then(|| "C".to_string())
 }
 
 /// Polish locative → nominative for common programming languages ("w Ruście" → Rust).
@@ -399,6 +406,15 @@ impl ConversationState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn languages_including_plain_c() {
+        assert_eq!(detect_language("napisz funkcję w C, która odwraca napis").as_deref(), Some("C"));
+        assert_eq!(detect_language("Napisz to w C++").as_deref(), Some("C++"));
+        assert_eq!(detect_language("przykład w C#").as_deref(), Some("C#"));
+        assert_eq!(detect_language("funkcja w Pythonie").as_deref(), Some("Python"));
+        assert_eq!(detect_language("co to jest pies"), None);
+    }
+
     use super::*;
 
     #[test]

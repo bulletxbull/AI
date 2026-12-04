@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use tree_sitter::{Node, Parser};
+// (grammars for C, C++, JS, TS, Go and Java are used by `doc_comment_pairs` through `code_lang`)
 
 fn first_sentence(doc: &str) -> Option<String> {
     let line = doc.trim().lines().next()?.trim().trim_end_matches(['.', ':']).to_string();
@@ -102,6 +103,77 @@ fn rust_pairs(src: &str, parser: &mut Parser, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Text of a doc comment (`/** … */`, `/* … */`, `// …`, `/// …`) without comment markers and tags.
+fn comment_text(raw: &str) -> String {
+    raw.lines().map(|l| l.trim().trim_start_matches("/**").trim_start_matches("/*").trim_end_matches("*/")
+        .trim_start_matches("///").trim_start_matches("//").trim_start_matches('*').trim())
+        .take_while(|l| !l.starts_with('@') && !l.starts_with('\\'))   // stop at @param / \\brief-style tags
+        .filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Functions documented by the comment right above them, for C-like languages (C, C++, JS, TS, Go, Java).
+/// `kinds`: node kinds of function definitions in the language's grammar.
+fn doc_comment_pairs(src: &str, parser: &mut Parser, kinds: &[&str], out: &mut Vec<(String, String)>) {
+    let Some(tree) = parser.parse(src, None) else { return };
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let mut c = node.walk();
+        for child in node.children(&mut c) {
+            stack.push(child);
+        }
+        if !kinds.contains(&node.kind()) || node.has_error() {
+            continue;
+        }
+        // the comment block directly above (no empty line between comment and function)
+        let mut parts = vec![];
+        let mut cur = node;
+        while let Some(p) = cur.prev_sibling() {
+            if p.kind() != "comment" || cur.start_position().row > p.end_position().row + 1 {
+                break;
+            }
+            parts.push(&src[p.byte_range()]);
+            cur = p;
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        parts.reverse();
+        let doc = comment_text(&parts.join("\n"));
+        let low = doc.to_lowercase();
+        if low.contains("copyright") || low.contains("license") || low.contains("spdx") || low.contains("todo") || low.contains("fixme") {
+            continue;
+        }
+        let Some(desc) = first_sentence(&doc) else { continue };
+        // dedent: the first line starts at the node, the following ones carry the enclosing indentation
+        let col = node.start_position().column;
+        let code: String = src[node.byte_range()].lines().enumerate()
+            .map(|(i, l)| if i > 0 && l.len() >= col && l.is_char_boundary(col) && l[..col].trim().is_empty() { &l[col..] } else { l })
+            .collect::<Vec<_>>().join("\n");
+        let first_line = code.lines().next().unwrap_or("");
+        let low_code = code.to_lowercase();
+        if first_line.to_lowercase().contains("test") || code.contains("#if")
+            || ["not implemented", "not available", "unimplemented", "todo", "not supported"].iter().any(|m| low_code.contains(m)) {
+            continue;
+        }
+        if (3..=40).contains(&code.lines().count()) && code.len() <= 1200 {
+            out.push((desc, code));
+        }
+    }
+}
+
+/// tree-sitter grammar, function node kinds and Polish request prefix per corpus language
+fn code_lang(lang: &str) -> Option<(tree_sitter::Language, &'static [&'static str], &'static str)> {
+    Some(match lang {
+        "C" => (tree_sitter_c::LANGUAGE.into(), &["function_definition"][..], "Napisz funkcję w C"),
+        "C++" => (tree_sitter_cpp::LANGUAGE.into(), &["function_definition"][..], "Napisz funkcję w C++"),
+        "JavaScript" => (tree_sitter_javascript::LANGUAGE.into(), &["function_declaration"][..], "Napisz funkcję w JavaScripcie"),
+        "TypeScript" => (tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(), &["function_declaration"][..], "Napisz funkcję w TypeScripcie"),
+        "Go" => (tree_sitter_go::LANGUAGE.into(), &["function_declaration"][..], "Napisz funkcję w Go"),
+        "Java" => (tree_sitter_java::LANGUAGE.into(), &["method_declaration"][..], "Napisz metodę w Javie"),
+        _ => return None,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let home = PathBuf::from(std::env::var("HOME").unwrap()).join(".aether");
@@ -134,28 +206,50 @@ fn main() {
     py.set_language(&tree_sitter_python::LANGUAGE.into()).unwrap();
     let mut rs = Parser::new();
     rs.set_language(&tree_sitter_rust::LANGUAGE.into()).unwrap();
+    let mut other: std::collections::HashMap<String, Parser> = std::collections::HashMap::new();
+    let mut per_lang: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let per_lang_max: usize = get("--max-per-language").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
 
     let mut seen = HashSet::new();
     let mut rows: Vec<Value> = vec![];
     let (mut n_py, mut n_rs) = (0usize, 0usize);
-    for file in ["code-python-stdlib.jsonl", "code-github.jsonl"] {
-        let Ok(f) = std::fs::File::open(home.join("corpus").join(file)) else { continue };
+    // the cleaned corpus when it exists (no junk, no duplicates), otherwise the raw files
+    let clean_dir = home.join("corpus-clean");
+    let dir = if clean_dir.join("clean-report.json").exists() { clean_dir } else { home.join("corpus") };
+    let files: Vec<PathBuf> = std::fs::read_dir(&dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("code-") && n.to_string_lossy().ends_with(".jsonl")))
+        .collect()).unwrap_or_default();
+    let mut files = files;
+    files.sort();
+    for file in files {
+        let Ok(f) = std::fs::File::open(&file) else { continue };
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             let Ok(d) = serde_json::from_str::<Value>(&line) else { continue };
             let (lang, text) = (d["language"].as_str().unwrap_or(""), d["text"].as_str().unwrap_or(""));
             let src = text.split_once("\n\n").map(|(_, b)| b).unwrap_or(text);
             let mut pairs = vec![];
-            match lang {
-                "Python" => python_pairs(src, &mut py, &mut pairs),
-                "Rust" => rust_pairs(src, &mut rs, &mut pairs),
-                _ => continue,
-            }
+            let prefix: &str = match lang {
+                "Python" => { python_pairs(src, &mut py, &mut pairs); "Napisz funkcję w Pythonie" }
+                "Rust" => { rust_pairs(src, &mut rs, &mut pairs); "Napisz funkcję w Ruście" }
+                _ => {
+                    let Some((grammar, kinds, prefix)) = code_lang(lang) else { continue };
+                    let p = other.entry(lang.to_string()).or_insert_with(|| {
+                        let mut p = Parser::new();
+                        p.set_language(&grammar).unwrap();
+                        p
+                    });
+                    doc_comment_pairs(src, p, kinds, &mut pairs);
+                    prefix
+                }
+            };
             for (desc, code) in pairs {
-                if !seen.insert(code.clone()) {
+                let count = per_lang.entry(lang.to_string()).or_default();
+                if *count >= per_lang_max || !seen.insert(code.clone()) {
                     continue;
                 }
-                let (lname, prefix) = if lang == "Python" { ("Python", "Napisz funkcję w Pythonie") } else { ("Rust", "Napisz funkcję w Ruście") };
-                if lang == "Python" { n_py += 1 } else { n_rs += 1 }
+                *count += 1;
+                let lname = lang;
+                if lang == "Python" { n_py += 1 } else if lang == "Rust" { n_rs += 1 }
                 rows.push(json!({
                     "messages": [
                         {"role": "system", "content": format!("{CODE_SYSTEM} {lname}.")},
@@ -180,7 +274,8 @@ fn main() {
     for r in &rows {
         writeln!(f, "{r}").unwrap();
     }
-    println!("pary opis → kod: Python {n_py}, Rust {n_rs}; zapisano {} → {}", rows.len(), out_path.display());
+    let _ = (n_py, n_rs);
+    println!("pary opis → kod: {per_lang:?}; zapisano {} → {}", rows.len(), out_path.display());
 }
 
 /// Code-focused SFT mix: every description → code pair plus a sample of ordinary conversations
