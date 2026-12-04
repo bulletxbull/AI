@@ -30,7 +30,7 @@ nvidia-smi
 ## 3. Kod i środowisko
 
 ```bash
-git clone https://github.com/bulletxbull/aether.git ~/aether
+git clone https://github.com/bulletxbull/AI.git ~/aether
 cd ~/aether
 
 # Środowisko Pythona tylko dla treningu (Arch nie pozwala instalować pakietów pip globalnie).
@@ -56,7 +56,18 @@ cargo test --release -p aether-app        # testy w Ruście
 
 Wszystko, co AETHER pobiera i trenuje, trafia do `~/.aether`, a nie do repozytorium.
 
-**A) Przeniesienie gotowych danych i modelu z poprzedniego komputera** (najszybciej, zachowuje wytrenowany model):
+**0) Pobranie wytrenowanego modelu i danych z GitHuba** (najprościej). Model, punkty kontrolne treningu, dataset, dane rozmów, korpus i indeks wiedzy są w wydaniu `dane-v1` repozytorium (git nie przyjmuje plików powyżej 100 MB, więc nie ma ich w samym kodzie):
+
+```bash
+sudo pacman -S --needed github-cli zstd
+gh auth login                      # repozytorium jest prywatne
+scripts/pobierz-dane.sh model      # tylko do rozmowy w AIM (~1,5 GB)
+scripts/pobierz-dane.sh            # wszystko, także do dalszego treningu (~2,8 GB)
+```
+
+Pobrany `runs/main/latest.pt` ma pełny stan treningu (wagi, optymalizator, krok), więc `train` i `sft` ruszają od miejsca, w którym skończyły na pierwszym komputerze.
+
+**A) Przeniesienie gotowych danych i modelu z poprzedniego komputera** (zachowuje też dane osobiste, np. historię rozmów):
 
 ```bash
 rsync -a --info=progress2 STARY_KOMPUTER:~/.aether/ ~/.aether/

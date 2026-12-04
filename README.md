@@ -52,6 +52,17 @@ Czy to pomaga, mierzy `python -m aether.eval.reasoning_gain` (prawdopodobieństw
 
 `AIM` używa własnego silnika inferencji w Ruście (`native/src/infer.rs`), bez PyTorcha: start ~0,5 s, ~560 tokenów/s na CPU. Po nowym checkpoincie wagi są automatycznie eksportowane do formatu `.aew`. Komenda leży w `~/.local/bin/AIM`.
 
+## Model i dane na nowym komputerze
+
+Wytrenowany model i dane treningowe nie są w kodzie (są za duże dla gita), tylko w wydaniu `dane-v1` na GitHubie:
+
+```bash
+scripts/pobierz-dane.sh model   # model do rozmowy + indeks wiedzy → ~/.aether
+scripts/pobierz-dane.sh         # wszystko: także punkty kontrolne, dataset, SFT i korpus do dalszego treningu
+```
+
+Wymaga `gh` (zalogowanego) i `zstd`. Szczegóły: [docs/TRENING-ARCH.md](docs/TRENING-ARCH.md), punkt 4.
+
 ## Instalacja
 
 ```bash
