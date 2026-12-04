@@ -1,41 +1,19 @@
-//! Long-term memory on disk: the same SQLite database (`~/.aether/data/memory.sqlite3`, table `memories`)
-//! the earlier versions used, so nothing remembered before is lost.
+//! Conversation memory of one user, stored in the Personal Database (`~/.aether/data/aether.sqlite3`):
 //!
-//! * exchanges are stored as episodic memories (restored at start if the last conversation was recent),
-//! * facts the user stated are stored as semantic memories; a newer value for the same subject/attribute
-//!   supersedes the old one (kept for history, not used),
-//! * search uses the full-text index over memories.
-
+//! * every exchange goes into the user's current conversation (`conversations` / `messages`);
+//! * facts the user stated go into `user_memory` (type long_term, kind fact, source "wypowiedź
+//!   użytkownika"); a newer value of the same subject/attribute supersedes the old one;
+//! * search returns only memories related to the query, never the whole store.
+//!
+//! The old single-user database (`memory.sqlite3`) is imported once into the local account, so nothing
+//! remembered by earlier versions is lost; the old file is left untouched.
 use crate::context::Fact;
-use crate::knowledge::{key_terms, stem};
-use rusqlite::{params, Connection};
-use serde_json::{json, Value};
+use crate::userdb::auth::{self, Session};
+use crate::userdb::store::{NewMemory, UserData};
+use crate::userdb::{Db, DbResult};
+use serde_json::json;
+use std::cell::Cell;
 use std::path::Path;
-
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS memories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL CHECK (kind IN ('semantic','episodic','procedural')),
-    content TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
-    confidence REAL NOT NULL CHECK (confidence BETWEEN 0 AND 1), sources TEXT NOT NULL DEFAULT '[]',
-    created REAL NOT NULL, updated REAL NOT NULL, valid_until REAL, status TEXT NOT NULL DEFAULT 'active',
-    superseded_by INTEGER REFERENCES memories(id), meta TEXT NOT NULL DEFAULT '{}');
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(content, subject, content='memories', content_rowid='id',
-    tokenize='unicode61 remove_diacritics 2');
-CREATE TRIGGER IF NOT EXISTS mem_ai AFTER INSERT ON memories BEGIN
-    INSERT INTO memories_fts(rowid, content, subject) VALUES (new.id, new.content, new.subject); END;
-CREATE TRIGGER IF NOT EXISTS mem_ad AFTER DELETE ON memories BEGIN
-    INSERT INTO memories_fts(memories_fts, rowid, content, subject) VALUES ('delete', old.id, old.content, old.subject); END;
-"#;
-
-fn now() -> f64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
-}
-
-pub struct MemoryDb {
-    db: Connection,
-    pub session: String,
-}
 
 #[derive(Clone, Debug)]
 pub struct Exchange {
@@ -44,73 +22,183 @@ pub struct Exchange {
     pub time: f64,
 }
 
+pub struct MemoryDb {
+    pub db: Db,
+    pub session: Session,
+    conversation: Cell<Option<i64>>,
+    /// active project (conversations and project memory are attached to it)
+    pub project: Cell<Option<i64>>,
+}
+
+fn fact_category(f: &Fact) -> String {
+    format!("fakt:{}|{}", f.subject, f.attribute)
+}
+
 impl MemoryDb {
-    pub fn open(path: &Path) -> rusqlite::Result<MemoryDb> {
-        let db = Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-        db.execute_batch(SCHEMA)?;
-        Ok(MemoryDb { db, session: format!("{:.0}", now()) })
+    pub fn for_user(db: Db, session: Session) -> MemoryDb {
+        MemoryDb { db, session, conversation: Cell::new(None), project: Cell::new(None) }
     }
 
-    pub fn record_exchange(&self, user: &str, answer: &str, intent: &str, effort: &str) -> rusqlite::Result<()> {
-        let t = now();
-        let content = format!("Zadanie: {user}\nDecyzja: rozmowa (effort {effort})\nWynik: {answer}");
-        let meta = json!({"kind": "rozmowa", "task": user, "outcome": answer, "intent": intent, "session": self.session,
-                          "time": t, "success": true});
-        self.db.execute("INSERT INTO memories (kind, content, subject, confidence, created, updated, meta) VALUES ('episodic', ?1, '', 1.0, ?2, ?2, ?3)",
-                        params![content, t, meta.to_string()])?;
+    /// The local terminal user (OS account) on `~/.aether/data/aether.sqlite3`.
+    pub fn open_local(home: &Path) -> DbResult<MemoryDb> {
+        let db = Db::open(&home.join("data/aether.sqlite3"))?;
+        let os_user = std::env::var("USER").unwrap_or_else(|_| "local".into());
+        let session = auth::cli_session(&db, &os_user)?;
+        let m = MemoryDb::for_user(db, session);
+        let legacy = home.join("data/memory.sqlite3");
+        if legacy.is_file() && m.data().preference("legacy_memory_imported")?.is_none() {
+            let n = m.import_legacy(&legacy).unwrap_or(0);
+            m.data().set_preference("legacy_memory_imported", &n.to_string())?;
+        }
+        if let Ok(Some(p)) = m.data().active_project() {
+            m.project.set(Some(p.id));
+        }
+        Ok(m)
+    }
+
+    pub fn data(&self) -> UserData<'_> {
+        UserData::new(&self.db, &self.session)
+    }
+
+    /// Start a new conversation (the next exchange opens it).
+    pub fn new_conversation(&self) {
+        self.conversation.set(None);
+    }
+
+    /// Continue an existing conversation (the API chooses it per request).
+    pub fn set_conversation(&self, id: i64) {
+        self.conversation.set(Some(id));
+    }
+
+    pub fn conversation_id(&self) -> Option<i64> {
+        self.conversation.get()
+    }
+
+    pub fn record_exchange(&self, user: &str, answer: &str, intent: &str, effort: &str) -> DbResult<()> {
+        let d = self.data();
+        let cid = match self.conversation.get() {
+            Some(c) => c,
+            None => {
+                let title: String = user.chars().take(60).collect();
+                let c = d.create_conversation(&title, self.project.get())?;
+                self.conversation.set(Some(c));
+                c
+            }
+        };
+        d.add_message(cid, "user", user, json!({}))?;
+        d.add_message(cid, "assistant", answer, json!({"intent": intent, "effort": effort}))?;
         Ok(())
     }
 
-    /// The last exchanges, if the newest is younger than `minutes`.
+    /// The last exchanges, if they are younger than `minutes` (context restored at start).
     pub fn recent_exchanges(&self, minutes: f64, n: usize) -> Vec<Exchange> {
-        let cutoff = now() - minutes * 60.0;
-        let mut st = match self.db.prepare("SELECT meta FROM memories WHERE kind='episodic' AND status='active' AND created >= ?1 ORDER BY id DESC LIMIT ?2") {
-            Ok(s) => s,
-            Err(_) => return vec![],
-        };
-        let rows: Vec<String> = st.query_map(params![cutoff, n as i64], |r| r.get(0)).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default();
-        let mut out: Vec<Exchange> = rows.iter().filter_map(|m| serde_json::from_str::<Value>(m).ok())
-            .filter(|m| m["kind"] == "rozmowa")
-            .map(|m| Exchange { user: m["task"].as_str().unwrap_or("").into(), answer: m["outcome"].as_str().unwrap_or("").into(),
-                                time: m["time"].as_f64().unwrap_or(0.0) })
-            .collect();
-        out.reverse();
+        let since = crate::userdb::now() - (minutes * 60.0) as i64;
+        let msgs = self.data().recent_messages(since, (n * 2) as i64).unwrap_or_default();
+        let mut out = vec![];
+        let mut i = 0;
+        while i + 1 < msgs.len() {
+            if msgs[i].role == "user" && msgs[i + 1].role == "assistant" && msgs[i].conversation_id == msgs[i + 1].conversation_id {
+                out.push(Exchange { user: msgs[i].content.clone(), answer: msgs[i + 1].content.clone(), time: msgs[i].created_at as f64 });
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
         out
     }
 
-    pub fn save_fact(&self, f: &Fact) -> rusqlite::Result<()> {
-        let t = now();
-        self.db.execute("UPDATE memories SET status='superseded', updated=?1 WHERE kind='semantic' AND status='active' AND subject=?2 AND json_extract(meta, '$.fact.attribute')=?3",
-                        params![t, f.subject, f.attribute])?;
-        let meta = json!({"fact": {"subject": f.subject, "attribute": f.attribute, "value": f.value, "qualifier": f.qualifier}});
-        self.db.execute("INSERT INTO memories (kind, content, subject, confidence, sources, created, updated, meta) VALUES ('semantic', ?1, ?2, 0.9, '[\"user_statement\"]', ?3, ?3, ?4)",
-                        params![format!("{} — {}: {}", f.subject, f.attribute, f.value), f.subject, t, meta.to_string()])?;
+    pub fn save_fact(&self, f: &Fact) -> DbResult<()> {
+        let content = if f.qualifier.is_empty() { format!("{} — {}: {}", f.subject, f.attribute, f.value) } else { format!("{} — {}: {} ({})", f.subject, f.attribute, f.value, f.qualifier) };
+        self.data().remember(&NewMemory {
+            memory_type: if f.subject.contains("projekt") { "project" } else { "long_term" },
+            kind: "fact", category: &fact_category(f), content: &content, importance: 0.7, confidence: 0.9,
+            source: "wypowiedź użytkownika", project_id: if f.subject.contains("projekt") { self.project.get() } else { None },
+        })?;
         Ok(())
     }
 
     pub fn load_facts(&self) -> Vec<Fact> {
-        let Ok(mut st) = self.db.prepare("SELECT meta FROM memories WHERE kind='semantic' AND status='active' AND json_extract(meta, '$.fact') IS NOT NULL ORDER BY id") else { return vec![] };
-        let rows: Vec<String> = st.query_map([], |r| r.get(0)).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default();
-        rows.iter().filter_map(|m| serde_json::from_str::<Value>(m).ok()).map(|m| {
-            let f = &m["fact"];
-            Fact { subject: f["subject"].as_str().unwrap_or("").into(), attribute: f["attribute"].as_str().unwrap_or("").into(),
-                   value: f["value"].as_str().unwrap_or("").into(), qualifier: f["qualifier"].as_str().unwrap_or("").into(), turn: 0 }
-        }).collect()
+        let d = self.data();
+        let mut v: Vec<Fact> = ["long_term", "project"].iter().flat_map(|t| d.memories(Some(t), 200).unwrap_or_default())
+            .filter(|m| m.kind == "fact" && m.category.starts_with("fakt:"))
+            .filter_map(|m| {
+                let (subject, attribute) = m.category.trim_start_matches("fakt:").split_once('|')?;
+                let rest = m.content.split_once(": ").map(|(_, v)| v).unwrap_or("");
+                let (value, qualifier) = match rest.rsplit_once(" (") {
+                    Some((v, q)) if q.ends_with(')') => (v.to_string(), q.trim_end_matches(')').to_string()),
+                    _ => (rest.to_string(), String::new()),
+                };
+                Some(Fact { subject: subject.into(), attribute: attribute.into(), value, qualifier, turn: 0 })
+            }).collect();
+        v.dedup_by(|a, b| a.subject == b.subject && a.attribute == b.attribute);
+        v
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<(String, String)> {
-        let terms: Vec<String> = key_terms(query, 8).iter().map(|w| format!("\"{}\"*", stem(w))).collect();
-        if terms.is_empty() {
-            return vec![];
+        let d = self.data();
+        let mut hits: Vec<(String, String)> = d.recall(query, self.project.get(), limit as i64).unwrap_or_default().into_iter()
+            .map(|m| (format!("{} · {}", m.memory_type, m.kind), m.content)).collect();
+        // also past conversation lines containing the query words
+        let words: Vec<String> = query.to_lowercase().split_whitespace().filter(|w| w.chars().count() >= 4).map(|w| w.chars().take(6).collect()).collect();
+        if !words.is_empty() && hits.len() < limit {
+            for m in d.recent_messages(0, 200).unwrap_or_default().into_iter().rev() {
+                let lc = m.content.to_lowercase();
+                if m.role == "user" && words.iter().any(|w| lc.contains(w.as_str())) {
+                    hits.push(("rozmowa".into(), m.content));
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
         }
-        let Ok(mut st) = self.db.prepare("SELECT m.kind, m.content FROM memories_fts JOIN memories m ON m.id = memories_fts.rowid WHERE memories_fts MATCH ?1 AND m.status='active' ORDER BY bm25(memories_fts) LIMIT ?2") else { return vec![] };
-        st.query_map(params![terms.join(" OR "), limit as i64], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+        hits
     }
 
     pub fn stats(&self) -> Vec<(String, i64)> {
-        let Ok(mut st) = self.db.prepare("SELECT kind, count(*) FROM memories WHERE status='active' GROUP BY kind") else { return vec![] };
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+        let c = match self.db.conn() {
+            Ok(c) => c,
+            Err(_) => return vec![],
+        };
+        let q = |sql: &str| c.query_row(sql, [self.session.user_id], |r| r.get::<_, i64>(0)).unwrap_or(0);
+        vec![
+            ("rozmowy".into(), q("SELECT count(*) FROM conversations WHERE user_id = ?1")),
+            ("wiadomości".into(), q("SELECT count(*) FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.user_id = ?1")),
+            ("pamięć".into(), q("SELECT count(*) FROM user_memory WHERE user_id = ?1 AND superseded_by IS NULL")),
+            ("projekty".into(), q("SELECT count(*) FROM projects WHERE user_id = ?1")),
+        ]
+    }
+
+    /// One-time import of the pre-2.1 single-user memory (episodic exchanges and semantic facts).
+    fn import_legacy(&self, path: &Path) -> DbResult<usize> {
+        let old = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut st = old.prepare("SELECT kind, meta FROM memories WHERE status = 'active' ORDER BY id")?;
+        let rows: Vec<(String, String)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.filter_map(Result::ok).collect();
+        let d = self.data();
+        let mut n = 0;
+        let mut conv: Option<(String, i64)> = None;
+        for (kind, meta) in rows {
+            let Ok(m) = serde_json::from_str::<serde_json::Value>(&meta) else { continue };
+            if kind == "episodic" && m["kind"] == "rozmowa" {
+                let session = m["session"].as_str().unwrap_or("").to_string();
+                let cid = match &conv {
+                    Some((s, c)) if *s == session => *c,
+                    _ => {
+                        let c = d.create_conversation(&format!("import: {}", m["task"].as_str().unwrap_or("").chars().take(50).collect::<String>()), None)?;
+                        conv = Some((session, c));
+                        c
+                    }
+                };
+                d.add_message(cid, "user", m["task"].as_str().unwrap_or(""), json!({"imported": true}))?;
+                d.add_message(cid, "assistant", m["outcome"].as_str().unwrap_or(""), json!({"imported": true, "intent": m["intent"]}))?;
+                n += 1;
+            } else if kind == "semantic" && m["fact"].is_object() {
+                let f = &m["fact"];
+                self.save_fact(&Fact { subject: f["subject"].as_str().unwrap_or("").into(), attribute: f["attribute"].as_str().unwrap_or("").into(),
+                                       value: f["value"].as_str().unwrap_or("").into(), qualifier: f["qualifier"].as_str().unwrap_or("").into(), turn: 0 })?;
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -119,22 +207,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exchanges_and_facts_persist() {
-        let path = std::env::temp_dir().join(format!("aether_mem_{}.sqlite3", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        {
-            let m = MemoryDb::open(&path).unwrap();
-            m.record_exchange("Mój projekt nazywa się AETHER.", "Zapamiętałem.", "STATEMENT", "high").unwrap();
-            let f = Fact { subject: "mój projekt".into(), attribute: "język".into(), value: "Python".into(), qualifier: String::new(), turn: 0 };
-            m.save_fact(&f).unwrap();
-            m.save_fact(&Fact { value: "Rust".into(), ..f }).unwrap();
-        }
-        let m = MemoryDb::open(&path).unwrap(); // "restart"
-        assert_eq!(m.recent_exchanges(30.0, 4)[0].user, "Mój projekt nazywa się AETHER.");
+    fn exchanges_and_facts_persist_per_user() {
+        let db = crate::userdb::test_db("memory");
+        let s = auth::cli_session(&db, "ola").unwrap();
+        let m = MemoryDb::for_user(db.clone(), s);
+        m.record_exchange("hej", "Cześć!", "GREETING", "HIGH").unwrap();
+        m.record_exchange("co u ciebie", "W porządku.", "SMALL_TALK", "HIGH").unwrap();
+        let r = m.recent_exchanges(5.0, 4);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1].answer, "W porządku.");
+        m.save_fact(&Fact { subject: "ja".into(), attribute: "imię".into(), value: "Ola".into(), qualifier: String::new(), turn: 1 }).unwrap();
+        m.save_fact(&Fact { subject: "ja".into(), attribute: "imię".into(), value: "Aleksandra".into(), qualifier: String::new(), turn: 2 }).unwrap();
         let facts = m.load_facts();
         assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0].value, "Rust"); // the newer value superseded the old one
-        assert!(!m.search("projekt AETHER", 5).is_empty());
-        std::fs::remove_file(&path).ok();
+        assert_eq!(facts[0].value, "Aleksandra");
+        assert!(m.search("jak mam na imię", 5).iter().any(|(_, c)| c.contains("Aleksandra")));
+        // another user sees none of it
+        auth::register(&db, "obcy", None, "haslo-obcego-123").unwrap();
+        let (_, other) = auth::login(&db, "obcy", "haslo-obcego-123", "t").unwrap();
+        let o = MemoryDb::for_user(db, other);
+        assert!(o.recent_exchanges(5.0, 4).is_empty() && o.load_facts().is_empty() && o.search("Aleksandra imię", 5).is_empty());
     }
 }

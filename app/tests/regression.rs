@@ -50,7 +50,7 @@ fn chat_or_code(p: &Prompt) -> Vec<String> {
     match p {
         Prompt::Code { base: None, .. } => vec![CODE.into()],
         Prompt::Code { base: Some(b), .. } => vec![format!("{b}\n\ndef podziel(a, b):\n    return a / b")],
-        Prompt::Chat { .. } => vec!["Cześć! W czym mogę pomóc?".into()],
+        Prompt::Chat { .. } | Prompt::Continue { .. } => vec!["Cześć! W czym mogę pomóc?".into()],
     }
 }
 
@@ -77,7 +77,7 @@ fn t2_small_talk() {
 fn t3_continuation_keeps_python_and_produces_code() {
     let (mut a, prompts) = assistant(Box::new(|p: &Prompt| match p {
         Prompt::Code { .. } => vec![CODE.into()],
-        Prompt::Chat { .. } => vec!["Mogę spróbować.".into()],
+        Prompt::Chat { .. } | Prompt::Continue { .. } => vec!["Mogę spróbować.".into()],
     }), Level::High);
     say(&mut a, "Napisz krótki kod w Pythonie");
     let r = say(&mut a, "Ale i tak spróbuj");
