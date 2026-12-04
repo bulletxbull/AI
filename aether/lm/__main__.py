@@ -1,6 +1,7 @@
 """AETHER language model pipeline:  python -m aether.lm <command>
 
-  fetch-wikipedia --mb 600        download & clean Polish Wikipedia (prefix of the dump)
+  fetch-wikipedia --mb 600        download & clean Polish Wikipedia (prefix of the dump; --mb 0 = whole dump,
+                                  --project wikisource|wikibooks|wikiquote|wikinews|wikivoyage)
   fetch-lektury                   download Polish public-domain literature (Wolne Lektury)
   fetch-code                      source code of permissively licensed open-source projects
   knowledge                       build the knowledge index used by reasoning levels
@@ -33,7 +34,9 @@ def corpus_files(cfg: Config) -> list[Path]:
 
 def cmd_fetch_wikipedia(cfg, a):
     from ..corpus.sources import fetch_wikipedia
-    print(fetch_wikipedia(cfg.corpus_dir / f"wikipedia-{a.lang}.jsonl", a.mb, a.lang))
+    name = f"wikipedia-{a.lang}" if a.project == "wiki" else f"{a.project}-{a.lang}"
+    print(fetch_wikipedia(cfg.corpus_dir / f"{name}.jsonl", a.mb, a.lang, project=a.project,
+                          min_chars=a.min_chars))
 
 
 def cmd_fetch_lektury(cfg, a):
@@ -96,9 +99,10 @@ def cmd_dataset(cfg, a):
     from .tokenizer import Tokenizer
     tok = Tokenizer.load(cfg.tokenizer_path)
     out = cfg.datasets_dir / a.name
+    files = sorted(Path(a.corpus).expanduser().glob("*.jsonl")) if a.corpus else corpus_files(cfg)
     t = time.time()
-    stats = tok.encode_corpus_to_bin(corpus_files(cfg), out, a.val_fraction)
-    stats.update(seconds=round(time.time() - t, 1), sources=[f.name for f in corpus_files(cfg)],
+    stats = tok.encode_corpus_to_bin(files, out, a.val_fraction)
+    stats.update(seconds=round(time.time() - t, 1), sources=[str(f) for f in files],
                  tokenizer=str(cfg.tokenizer_path), vocab_size=tok.vocab_size)
     (out / "meta.json").write_text(json.dumps(stats, ensure_ascii=False))
     print(stats)
@@ -115,6 +119,9 @@ def cmd_bench(cfg, a):
         mcfg = ModelConfig(vocab_size=vocab, **PRESETS[name])
         model = AetherLM(mcfg).cuda()
         opt = make_optimizer(model, TrainConfig("", "", ""))
+        from .train import autocast
+        torch.backends.cuda.matmul.allow_tf32 = True
+        fwd = torch.compile(model) if a.compile else model
         B, T = a.batch, mcfg.max_seq_len
         x = torch.randint(0, vocab, (B, T), device="cuda")
         try:
@@ -122,7 +129,8 @@ def cmd_bench(cfg, a):
                 if i == 2:
                     torch.cuda.synchronize()
                     t = time.time()
-                _, loss = model(x, x)
+                with autocast("cuda"):
+                    _, loss = fwd(x, x)
                 loss.backward()
                 opt.step()
                 opt.zero_grad(set_to_none=True)
@@ -142,7 +150,7 @@ def cmd_train(cfg, a):
     c = TrainConfig(dataset=str(cfg.datasets_dir / a.dataset), out_dir=str(cfg.runs_dir / a.run),
                     tokenizer=str(cfg.tokenizer_path), preset=a.preset, batch_size=a.batch,
                     grad_accum=a.accum, max_steps=a.steps, lr=a.lr, max_hours=a.hours,
-                    killswitch_file=str(cfg.killswitch_file))
+                    killswitch_file=str(cfg.killswitch_file), compile=a.compile)
     audit = AuditLog(cfg.audit_log)
     audit.record("aether", "training_started", config=asdict(c))
     result = train(c)
@@ -202,6 +210,8 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="aether.lm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("fetch-wikipedia"); s.add_argument("--mb", type=int, default=600); s.add_argument("--lang", default="pl")
+    s.add_argument("--project", default="wiki", help="wiki · wikisource · wikibooks · wikiquote · wikinews · wikivoyage")
+    s.add_argument("--min-chars", type=int, default=400)
     s = sub.add_parser("fetch-lektury"); s.add_argument("--max-books", type=int)
     s = sub.add_parser("fetch-code"); s.add_argument("repos", nargs="*", help="owner/name; domyślnie lista wbudowana")
     sub.add_parser("knowledge", help="indeks wiedzy (Wikipedia) dla poziomów rozumowania")
@@ -209,13 +219,15 @@ def main(argv=None) -> int:
     s = sub.add_parser("tokenizer"); s.add_argument("--vocab", type=int, default=16384); s.add_argument("--sample-mb", type=int, default=300)
     s.add_argument("--force", action="store_true")
     s = sub.add_parser("dataset"); s.add_argument("--name", default="main"); s.add_argument("--val-fraction", type=float, default=0.005)
+    s.add_argument("--corpus", help="katalog z plikami .jsonl (domyślnie ~/.aether/corpus), np. ~/.aether/corpus-clean")
     s = sub.add_parser("bench"); s.add_argument("--presets", nargs="+", default=["s", "m", "l"])
     s.add_argument("--batch", type=int, default=8); s.add_argument("--iters", type=int, default=10)
+    s.add_argument("--compile", action="store_true")
     s = sub.add_parser("train")
     s.add_argument("--preset", default="s"); s.add_argument("--run", default="main"); s.add_argument("--dataset", default="main")
     s.add_argument("--steps", type=int, default=20000); s.add_argument("--batch", type=int, default=16)
     s.add_argument("--accum", type=int, default=4); s.add_argument("--lr", type=float, default=6e-4)
-    s.add_argument("--hours", type=float)
+    s.add_argument("--hours", type=float); s.add_argument("--compile", action="store_true")
     for name in ("sft-data", "sft", "after-pretrain"):
         s = sub.add_parser(name)
         s.add_argument("--base", default="main"); s.add_argument("--run", default="chat")

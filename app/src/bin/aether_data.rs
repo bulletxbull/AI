@@ -111,8 +111,21 @@ fn main() {
             get("--out").map(PathBuf::from).unwrap_or(home.join("sft/conversations_code.jsonl")));
         return;
     }
+    if args.get(1).map(String::as_str) == Some("clean") {
+        let out = get("--out").map(PathBuf::from).unwrap_or(home.join("corpus-clean"));
+        let min_words = get("--min-words").and_then(|v| v.parse().ok()).unwrap_or(30);
+        let inputs: Vec<PathBuf> = args.iter().skip(2).enumerate()
+            .filter(|(i, a)| !a.starts_with("--") && !args[i + 1].starts_with("--"))
+            .map(|(_, a)| PathBuf::from(a)).collect();
+        if inputs.is_empty() {
+            eprintln!("użycie: aether_data clean [--out katalog] [--min-words 30] plik1.jsonl plik2.jsonl …  (kolejność = priorytet przy duplikatach)");
+            std::process::exit(2);
+        }
+        clean_corpus(&inputs, &out, min_words, get("--samples").and_then(|v| v.parse().ok()).unwrap_or(20));
+        return;
+    }
     if args.get(1).map(String::as_str) != Some("code-sft") {
-        eprintln!("użycie: aether_data code-sft [--max N] [--out plik] | aether_data mix [--chat-n N] [--out plik]");
+        eprintln!("użycie: aether_data code-sft [--max N] [--out plik] | aether_data mix [--chat-n N] [--out plik] | aether_data clean …");
         std::process::exit(2);
     }
     let max: usize = get("--max").and_then(|v| v.parse().ok()).unwrap_or(10_000);
@@ -193,4 +206,109 @@ fn mix(home: &std::path::Path, chat_n: usize, out: PathBuf) {
         writeln!(f, "{r}").unwrap();
     }
     println!("mieszanka SFT: kod {} + rozmowy {} = {} → {}", code.len(), rows.len() - code.len(), rows.len(), out.display());
+}
+
+/// `aether_data clean`: junk filters + exact / near-duplicate removal + repeated paragraphs (see `aether::clean`).
+/// Files are processed in the given order; within duplicates the earliest document wins.
+/// A few rejected documents per reason go to `<out>/rejected-samples.jsonl`, to check the filters by eye.
+fn clean_corpus(inputs: &[PathBuf], out_dir: &std::path::Path, min_words: usize, samples: usize) {
+    use aether::clean::*;
+    use rayon::prelude::*;
+    use std::collections::{BTreeMap, HashSet as Set};
+    std::fs::create_dir_all(out_dir).unwrap();
+    let t0 = std::time::Instant::now();
+    let mut exact: Set<u64> = Set::new();
+    let mut near = NearDupIndex::new();
+    let mut paragraphs: Set<u64> = Set::new();
+    let mut report = serde_json::Map::new();
+    let mut sample_out = std::io::BufWriter::new(std::fs::File::create(out_dir.join("rejected-samples.jsonl")).unwrap());
+    let mut sample_n: std::collections::HashMap<(String, Reject), usize> = std::collections::HashMap::new();
+    let mut sample = |file: &str, r: Reject, d: &Value, text: &str| {
+        let n = sample_n.entry((file.to_string(), r)).or_default();
+        *n += 1;
+        if *n <= samples {
+            let _ = writeln!(sample_out, "{}", json!({"file": file, "reason": r.label(), "title": d["title"], "text": text.chars().take(1500).collect::<String>()}));
+        }
+    };
+    for input in inputs {
+        let name = input.file_name().unwrap().to_string_lossy().replace(".jsonl.part", ".jsonl");
+        let Ok(f) = std::fs::File::open(input) else { eprintln!("brak pliku {}", input.display()); continue };
+        let tmp = out_dir.join(format!("{name}.tmp"));
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&tmp).unwrap());
+        let mut rejected: BTreeMap<Reject, usize> = BTreeMap::new();
+        let (mut n_in, mut n_out, mut chars_in, mut chars_out, mut para_dropped) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut lines = BufReader::with_capacity(1 << 22, f).lines().map_while(Result::ok);
+        loop {
+            let chunk: Vec<String> = lines.by_ref().take(20_000).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            // parallel: parse, normalise, filter, hash
+            #[allow(clippy::type_complexity)]
+            let prepared: Vec<Option<(Value, String, Kind, ProseRules, Result<(), Reject>, u64, Option<[u32; NUM_HASHES]>)>> = chunk.par_iter().map(|line| {
+                let mut d: Value = serde_json::from_str(line).ok()?;
+                let mut text = normalize(d["text"].as_str()?);
+                let kind = if d["source"].as_str() == Some("code") || d.get("language").is_some() { Kind::Code } else { Kind::Prose };
+                let rules = if d["source"].as_str() == Some("wolnelektury") { ProseRules::literature() } else { ProseRules::standard(min_words) };
+                if kind == Kind::Prose {
+                    text = repair_prose(&text).0;
+                }
+                let verdict = match kind { Kind::Prose => check_prose(&text, rules), Kind::Code => check_code(&text) };
+                let (key, sig) = if verdict.is_ok() { (exact_key(&text), minhash(&text)) } else { (0, None) };
+                d["text"] = Value::Null;
+                Some((d, text, kind, rules, verdict, key, sig))
+            }).collect();
+            // sequential: duplicates depend on what was kept before
+            for (mut d, text, kind, rules, verdict, key, sig) in prepared.into_iter().flatten() {
+                n_in += 1;
+                chars_in += text.len();
+                if let Err(r) = verdict {
+                    sample(&name, r, &d, &text);
+                    *rejected.entry(r).or_default() += 1;
+                    continue;
+                }
+                if !exact.insert(key) {
+                    *rejected.entry(Reject::ExactDuplicate).or_default() += 1;
+                    continue;
+                }
+                if sig.as_ref().is_some_and(|s| near.check_insert(s)) {
+                    sample(&name, Reject::NearDuplicate, &d, &text);
+                    *rejected.entry(Reject::NearDuplicate).or_default() += 1;
+                    continue;
+                }
+                let text = if kind == Kind::Prose {
+                    let (t, dropped) = drop_seen_paragraphs(&text, &mut paragraphs);
+                    para_dropped += dropped;
+                    // mostly made of paragraphs already kept elsewhere → a copy; otherwise keep what is new
+                    if dropped > 0 && (t.len() * 2 < text.len() || check_prose(&t, rules).is_err()) {
+                        sample(&name, Reject::EmptyAfterParagraphDedup, &d, &text);
+                        *rejected.entry(Reject::EmptyAfterParagraphDedup).or_default() += 1;
+                        continue;
+                    }
+                    t
+                } else {
+                    text
+                };
+                chars_out += text.len();
+                d["text"] = Value::String(text);
+                writeln!(w, "{d}").unwrap();
+                n_out += 1;
+            }
+            eprint!("\r  {name}: {n_in} przeczytanych, {n_out} zostaje ({:.0} s)   ", t0.elapsed().as_secs_f64());
+        }
+        w.flush().unwrap();
+        drop(w);
+        std::fs::rename(&tmp, out_dir.join(&name)).unwrap();
+        eprintln!();
+        let rej: serde_json::Map<String, Value> = rejected.iter().map(|(r, n)| (r.label().to_string(), json!(n))).collect();
+        println!("{name}: {n_in} → {n_out} dokumentów ({:.0}% zostaje), {:.0} → {:.0} MB tekstu, usunięte akapity-powtórki: {para_dropped}",
+                 100.0 * n_out as f64 / n_in.max(1) as f64, chars_in as f64 / 1e6, chars_out as f64 / 1e6);
+        for (r, n) in &rejected {
+            println!("    {:<40} {n}", r.label());
+        }
+        report.insert(name, json!({"documents_in": n_in, "documents_out": n_out, "bytes_in": chars_in, "bytes_out": chars_out,
+                                    "paragraphs_dropped": para_dropped, "rejected": rej}));
+    }
+    std::fs::write(out_dir.join("clean-report.json"), serde_json::to_string_pretty(&Value::Object(report)).unwrap()).unwrap();
+    println!("gotowe w {:.0} s → {}", t0.elapsed().as_secs_f64(), out_dir.display());
 }

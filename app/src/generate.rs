@@ -43,10 +43,21 @@ pub struct GenReport {
     pub generated: usize,
     pub duplicates: usize,
     pub stopped_by_deadline: bool,
+    /// tokens in the prompt (input) that the model read
+    pub prompt_tokens: usize,
+    /// tokens written by the model across all attempts, duplicates included
+    pub generated_tokens: usize,
+    /// model context window (0 = unknown)
+    pub context_window: usize,
+    /// wall time spent writing tokens (after the prompt was read), ms
+    pub decode_ms: f64,
+    /// wall time spent reading the prompt (prefill), ms
+    pub prefill_ms: f64,
 }
 
 pub trait Generator {
-    /// `on_token(candidate index, text piece)` is called while a candidate is being written.
+    /// `on_token(candidate index, text piece)` is called exactly once per generated token; the piece is empty
+    /// while a token ends in the middle of a UTF-8 character (its text arrives with the next one).
     fn generate(&mut self, req: &GenRequest, on_token: &mut dyn FnMut(usize, &str)) -> GenReport;
     fn description(&self) -> String;
 }
@@ -87,6 +98,7 @@ pub fn collect(req: &GenRequest, mut attempt: impl FnMut(usize, f32, &mut dyn Fn
         let t = base_t + 0.15 * (req.regen - extra) as f32; // warmer after duplicates
         let Some(c) = attempt(i, t, on_token) else { break };
         rep.generated += 1;
+        rep.generated_tokens += c.tokens;
         i += 1;
         if rep.candidates.iter().any(|x| near_duplicate(&x.text, &c.text)) {
             rep.duplicates += 1;
@@ -229,12 +241,16 @@ impl Generator for LmGenerator {
         let is_code = matches!(req.prompt, Prompt::Code { .. }) && !self.chat_tuned;
         let penalty = if is_code { 1.15 } else { 1.3 }; // code repeats tokens legitimately, but not whole lines
         let mut base = State::new(&self.model.cfg);
+        let t_prefill = Instant::now();
         if self.model.prefill(&mut base, &ids).is_err() {
             return GenReport::default();
         }
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+        let t_decode = Instant::now();
         let (model, tok, rng) = (&self.model, &self.tok, &mut self.rng);
         let max_len = model.cfg.max_seq_len;
-        collect(req, |i, t, cb| {
+        let prompt_tokens = ids.len();
+        let mut rep = collect(req, |i, t, cb| {
             let mut st = base.clone();
             let mut out: Vec<u32> = vec![];
             let mut lps = vec![];
@@ -254,6 +270,8 @@ impl Generator for LmGenerator {
                 if !text.ends_with('\u{fffd}') {
                     cb(i, &text[shown.min(text.len())..]);
                     shown = text.len();
+                } else {
+                    cb(i, ""); // still one token: the counter on screen must match the model's real output
                 }
                 if is_code && (text.contains("\n\n\n") || text.lines().last().is_some_and(|l| l.ends_with(".py") && !l.contains(' ') && l.contains('/'))) {
                     break;
@@ -267,7 +285,12 @@ impl Generator for LmGenerator {
             }
             let mean = if lps.is_empty() { -99.0 } else { lps.iter().sum::<f32>() / lps.len() as f32 };
             Some(Candidate { text: text.trim().to_string(), tokens: out.len(), mean_logprob: mean, temperature: t })
-        }, on_token)
+        }, on_token);
+        rep.decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
+        rep.prefill_ms = prefill_ms;
+        rep.prompt_tokens = prompt_tokens;
+        rep.context_window = max_len;
+        rep
     }
 }
 

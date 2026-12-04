@@ -23,14 +23,29 @@ def _get(url: str, headers: dict | None = None, timeout: float = 60):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def fetch_wikipedia(out: Path, megabytes: int, lang: str = "pl", min_chars: int = 400, log=print) -> dict:
-    """Read the first `megabytes` of the multistream article dump via an HTTP Range request.
+# Wikimedia projects: dump name suffix → (site domain, license of the text)
+WIKI_PROJECTS = {
+    "wiki": ("wikipedia.org", "CC BY-SA 4.0"),
+    "wikisource": ("wikisource.org", "CC BY-SA 4.0 / domena publiczna"),
+    "wikibooks": ("wikibooks.org", "CC BY-SA 4.0"),
+    "wikiquote": ("wikiquote.org", "CC BY-SA 4.0"),
+    "wikinews": ("wikinews.org", "CC BY 2.5"),
+    "wikivoyage": ("wikivoyage.org", "CC BY-SA 4.0"),
+}
+
+
+def fetch_wikipedia(out: Path, megabytes: int, lang: str = "pl", min_chars: int = 400, log=print,
+                    project: str = "wiki") -> dict:
+    """Read the multistream article dump of a Wikimedia project (`megabytes` = 0: the whole dump,
+    otherwise only its first `megabytes` via an HTTP Range request).
 
     The multistream dump is a concatenation of independent bz2 streams (~100 pages each),
-    so a prefix can be decompressed without downloading the whole ~3 GB file.
-    License: CC BY-SA 4.0 (attribution = the article URL).
+    so a prefix can be decompressed without downloading the whole file.
+    License: see WIKI_PROJECTS (attribution = the page URL).
     """
-    url = f"https://dumps.wikimedia.org/{lang}wiki/latest/{lang}wiki-latest-pages-articles-multistream.xml.bz2"
+    domain, license_ = WIKI_PROJECTS[project]
+    source = f"wikipedia-{lang}" if project == "wiki" else f"{project}-{lang}"
+    url = f"https://dumps.wikimedia.org/{lang}{project}/latest/{lang}{project}-latest-pages-articles-multistream.xml.bz2"
     out.parent.mkdir(parents=True, exist_ok=True)
     dec = bz2.BZ2Decompressor()
     utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -47,8 +62,9 @@ def fetch_wikipedia(out: Path, megabytes: int, lang: str = "pl", min_chars: int 
                 data = b""
         return b"".join(parts)
 
-    with _get(url, {"Range": f"bytes=0-{megabytes * 2**20 - 1}"}, timeout=120) as resp, \
-            out.open("w", encoding="utf-8") as f:
+    tmp = out.with_suffix(".jsonl.part")
+    headers = {"Range": f"bytes=0-{megabytes * 2**20 - 1}"} if megabytes else {}
+    with _get(url, headers, timeout=120) as resp, tmp.open("w", encoding="utf-8") as f:
         while chunk := resp.read(1 << 20):
             downloaded += len(chunk)
             buf += utf8.decode(decompress(chunk))
@@ -60,14 +76,15 @@ def fetch_wikipedia(out: Path, megabytes: int, lang: str = "pl", min_chars: int 
                 text = clean(wikitext)
                 if len(text) < min_chars:
                     continue
-                f.write(json.dumps({"text": f"{title}\n\n{text}", "source": f"wikipedia-{lang}", "title": title,
-                                    "url": f"https://{lang}.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
-                                    "license": "CC BY-SA 4.0"}, ensure_ascii=False) + "\n")
+                f.write(json.dumps({"text": f"{title}\n\n{text}", "source": source, "title": title,
+                                    "url": f"https://{lang}.{domain}/wiki/" + urllib.parse.quote(title.replace(" ", "_")),
+                                    "license": license_}, ensure_ascii=False) + "\n")
                 written += 1
                 chars += len(text)
             if downloaded % (20 << 20) < (1 << 20):
-                log(f"  wikipedia: {downloaded >> 20}/{megabytes} MB, {written} artykułów, "
+                log(f"  {source}: {downloaded >> 20}/{megabytes or 'całość'} MB, {written} stron, "
                     f"{chars / 1e6:.0f}M znaków, {time.time() - t0:.0f}s")
+    tmp.replace(out)  # only a complete download replaces the previous file
     return {"articles": written, "chars": chars, "downloaded_mb": downloaded >> 20}
 
 

@@ -7,6 +7,7 @@ name = "aether-app"
 version = "2.0.0"
 dependencies = [
  "aether-native",
+ "rayon",
  "regex",
  "rusqlite",
  "rustyline",

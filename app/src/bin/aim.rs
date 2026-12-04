@@ -140,6 +140,26 @@ fn effort_color(l: Level) -> &'static str {
 }
 
 
+fn fmt_n(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "wygenerowane 146 (31 tok/s)" — what the model actually wrote; empty when the model was not used
+fn token_summary(t: &aether::assistant::TokenUsage) -> String {
+    if t.calls == 0 {
+        return String::new();
+    }
+    format!("wygenerowane {} ({:.0} tok/s)", fmt_n(t.generated), t.tokens_per_s())
+}
+
 fn print_trace(r: &Response, full: bool) {
     let t = &r.trace;
     let line = |icon: &str, text: String| println!("  {MUTED}│{R} {icon} {text}");
@@ -178,6 +198,14 @@ fn print_trace(r: &Response, full: bool) {
     }
     if !t.choice.is_empty() {
         line(&format!("{WARN}★{R}"), format!("{MUTED}wybór:{R} {}", t.choice));
+    }
+    let tk = &t.tokens;
+    if tk.calls > 0 {
+        let ctx = if tk.context_window > 0 { format!(" · kontekst {}/{} ({:.0}%)", fmt_n(tk.prompt / tk.calls), fmt_n(tk.context_window),
+                                                      100.0 * (tk.prompt / tk.calls) as f64 / tk.context_window as f64) } else { String::new() };
+        line(&format!("{ACCENT}#{R}"), format!("{MUTED}tokeny:{R} {} {MUTED}· w wybranej odpowiedzi {} · przeczytane (prompt) {}{}{}{R}", token_summary(tk),
+                                              if tk.answer > 0 { fmt_n(tk.answer) } else { "0 (wybrano cytat ze źródła)".into() }, fmt_n(tk.prompt), ctx,
+                                              if tk.calls > 1 { format!(" · wywołań modelu {}", tk.calls) } else { String::new() }));
     }
     line(&format!("{MUTED}◎{R}"), format!("{MUTED}pewność:{R} {} {MUTED}— {}{R}", r.confidence.level.label(), r.confidence.reasons.join("; ")));
     if full {
@@ -232,6 +260,7 @@ fn main() {
     let load_ms = t0.elapsed().as_millis();
 
     let mut last: Option<Response> = None;
+    let session_tokens = std::cell::Cell::new((0usize, 0usize)); // (prompt, generated)
     let respond = |a: &mut Assistant, text: &str, settings: &Settings, last: &mut Option<Response>| {
         println!();
         let t = Instant::now();
@@ -278,7 +307,11 @@ fn main() {
             Some(n) => format!("cytat ze źródła [{}]", n + 1),
             None => r.route.label().to_string(),
         };
-        println!("  {MUTED}{:.1} s · effort {}{}{R}{MUTED} · {route} · pewność {}{MUTED}{R}", t.elapsed().as_secs_f64(), effort_color(a.effort), a.effort.label(),
+        let tk = r.trace.tokens;
+        let (sp, sg) = session_tokens.get();
+        session_tokens.set((sp + tk.prompt, sg + tk.generated));
+        let tokens = if tk.calls > 0 { format!(" · wygenerowane {} tok · {:.0} tok/s", fmt_n(tk.generated), tk.tokens_per_s()) } else { " · 0 tok (bez modelu)".into() };
+        println!("  {MUTED}{:.1} s · effort {}{}{R}{MUTED} · {route} · pewność {}{MUTED}{tokens}{R}", t.elapsed().as_secs_f64(), effort_color(a.effort), a.effort.label(),
                  conf_badge(r.confidence.level));
         *last = Some(r);
     };
@@ -426,6 +459,8 @@ fn main() {
                 println!("  {MUTED}wiedza{R}    {}", if has_knowledge { "indeks Wikipedii" } else { "brak" });
                 println!("  {MUTED}pamięć{R}    {}", if has_memory { "SQLite ~/.aether/data/memory.sqlite3" } else { "brak" });
                 println!("  {MUTED}internet{R}  offline (moduł Research niezaimplementowany)");
+                let (sp, sg) = session_tokens.get();
+                println!("  {MUTED}tokeny{R}    w tej sesji model wygenerował {} (przeczytał {} z promptów)", fmt_n(sg), fmt_n(sp));
                 println!("  {MUTED}proces{R}    {}", rss.split_whitespace().skip(1).collect::<Vec<_>>().join(" "));
             }
             "/wyczysc" => print!("\x1b[2J\x1b[H"),

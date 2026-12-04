@@ -50,6 +50,8 @@ PRESETS: dict[str, dict] = {
     "s": dict(d_model=384, n_layers=8, n_heads=6, max_seq_len=512),        # ~21M
     "m": dict(d_model=512, n_layers=10, n_heads=8, max_seq_len=512),       # ~40M
     "l": dict(d_model=640, n_layers=12, n_heads=10, n_kv_heads=5, max_seq_len=1024),  # ~62M
+    # ~100.7M (88M without embeddings), 1024-token context; needs bf16 (Ampere+) to train in reasonable time
+    "xl": dict(d_model=768, n_layers=14, n_heads=12, n_kv_heads=4, max_seq_len=1024),
 }
 
 

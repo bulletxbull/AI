@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AETHER</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --line: #e2e5ea; --text: #1d2128; --muted: #6b7280;
+    --accent: #0e7c9a; --accent2: #7c4dcc; --ok: #1f8a4c; --warn: #b26b00; --bad: #c2363b;
+    --user: #e8f3f7; --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111418; --panel: #191d23; --line: #2a3038; --text: #e4e7ec; --muted: #8b93a0;
+      --accent: #5cc8e6; --accent2: #b294f0; --ok: #5bc98a; --warn: #f0b44c; --bad: #f07178; --user: #1c2a31;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--text); font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+         display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 10px 18px;
+           border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .04em; color: var(--accent); }
+  .pill { font-size: 12px; color: var(--muted); display: inline-flex; gap: 10px; align-items: center; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--bad); margin-right: 4px; }
+  .dot.on { background: var(--ok); }
+  .spacer { flex: 1; }
+  select, button { font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+                   border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover, select:hover { border-color: var(--accent); }
+  label.toggle { font-size: 13px; color: var(--muted); display: inline-flex; gap: 5px; align-items: center; cursor: pointer; }
+  #session { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  main { flex: 1; overflow-y: auto; padding: 18px 0 8px; }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 0 18px; }
+  .msg { margin: 0 0 18px; }
+  .who { font-size: 12px; font-weight: 600; letter-spacing: .05em; margin-bottom: 4px; }
+  .msg.user .who { color: var(--muted); }
+  .msg.bot .who { color: var(--accent); }
+  .bubble { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.user .bubble { background: var(--user); border-radius: 10px; padding: 8px 12px; display: inline-block; max-width: 100%; }
+  .bubble.tool { color: var(--ok); font-weight: 500; }
+  .live { font-family: var(--mono); font-size: 13px; color: var(--muted); }
+  .meta { margin-top: 6px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+  .tok { font-family: var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; padding: 0 6px; }
+  .conf-HIGH { color: var(--ok); } .conf-MEDIUM { color: var(--warn); } .conf-LOW { color: var(--bad); } .conf-UNKNOWN { color: var(--muted); }
+  .sources { margin-top: 6px; font-size: 13px; }
+  .sources details { margin: 2px 0; }
+  .sources summary { cursor: pointer; color: var(--accent); }
+  .sources .src { color: var(--muted); white-space: pre-wrap; padding: 4px 0 4px 18px; font-size: 13px; }
+  .trace { margin: 0 0 8px; border-left: 2px solid var(--line); padding: 2px 0 2px 12px; font-size: 13px; color: var(--muted); }
+  .trace summary { cursor: pointer; }
+  .trace .row { margin: 2px 0; }
+  .trace .k { color: var(--accent2); }
+  .trace .rej { color: var(--bad); } .trace .acc { color: var(--ok); }
+  pre.code { font-family: var(--mono); font-size: 13px; background: var(--panel); border: 1px solid var(--line);
+             border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 4px 0; }
+  .codehead { font-size: 12px; color: var(--muted); }
+  footer { border-top: 1px solid var(--line); background: var(--panel); padding: 12px 0; }
+  form { display: flex; gap: 8px; }
+  textarea { flex: 1; resize: none; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+             border-radius: 8px; padding: 9px 12px; min-height: 44px; max-height: 200px; }
+  textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  form button { background: var(--accent); color: var(--panel); border: none; padding: 0 18px; font-weight: 600; }
+  form button:disabled { opacity: .5; cursor: default; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .empty { color: var(--muted); text-align: center; margin-top: 12vh; }
+</style>
+</head>
+<body>
+<header>
+  <h1>AETHER</h1>
+  <span class="pill" id="status">…</span>
+  <span class="spacer"></span>
+  <span id="session" >sesja: model wygenerował 0 tok</span>
+  <select id="effort" title="Effort — ile pracy AETHER wkłada w odpowiedź"></select>
+  <label class="toggle"><input type="checkbox" id="showTrace" checked> przebieg</label>
+  <button id="newBtn" title="AETHER zapomina bieżący wątek (zapamiętane fakty zostają)">Nowa rozmowa</button>
+</header>
+<main id="log"><div class="wrap" id="msgs"><p class="empty" id="empty">Zadaj pytanie. Enter wysyła, Shift+Enter to nowa linia.</p></div></main>
+<footer><div class="wrap">
+  <form id="form"><textarea id="input" rows="1" placeholder="Napisz do AETHER…" autofocus></textarea><button id="send">Wyślij</button></form>
+  <div class="hint" id="hint"></div>
+</div></footer>
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (n) => Number(n || 0).toLocaleString("pl-PL");
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let busy = false;
+
+function setSession(s) {
+  if (!s) return;
+  $("session").textContent = `sesja: model wygenerował ${fmt(s.generated)} tok`;
+  $("session").title = `Tokeny napisane przez model w tej sesji serwera (wszystkie warianty). Przeczytane z promptów: ${fmt(s.prompt)}`;
+}
+
+async function loadStatus() {
+  const s = await (await fetch("/api/status")).json();
+  const st = $("status"); st.textContent = "";
+  st.append(el("span", null, s.model));
+  for (const [name, on] of [["model", s.has_model], ["wiedza", s.has_knowledge], ["pamięć", s.has_memory]]) {
+    const w = el("span"); const d = el("span", "dot" + (on ? " on" : "")); w.append(d, name); st.append(w);
+  }
+  const sel = $("effort"); sel.textContent = "";
+  for (const l of s.levels) { const o = el("option", null, l.label); o.value = l.name; o.title = l.description; sel.append(o); }
+  sel.value = s.effort;
+  $("hint").textContent = s.levels.find(l => l.name === s.effort)?.description || "";
+  setSession(s.session_tokens);
+  for (const h of s.history || []) { addUser(h.user); const b = addBot(); b.bubble.textContent = h.answer; b.meta.append(el("span", null, "z poprzedniej rozmowy")); }
+}
+
+function scroll() { const m = $("log"); m.scrollTop = m.scrollHeight; }
+function addUser(text) {
+  $("empty")?.remove();
+  const m = el("div", "msg user"); m.append(el("div", "who", "TY"), el("div", "bubble", text)); $("msgs").append(m); scroll();
+}
+function addBot() {
+  const m = el("div", "msg bot");
+  const trace = el("div"); const live = el("div", "live"); const bubble = el("div", "bubble"); const extra = el("div"); const meta = el("div", "meta");
+  m.append(el("div", "who", "AETHER"), trace, live, bubble, extra, meta); $("msgs").append(m); scroll();
+  return { trace, live, bubble, extra, meta };
+}
+
+function renderTrace(box, r) {
+  const t = r.trace, tk = r.tokens;
+  const d = el("details", "trace"); d.open = $("showTrace").checked;
+  d.append(el("summary", null, "przebieg"));
+  const row = (k, v, cls) => { const p = el("div", "row " + (cls || "")); p.append(el("span", "k", k + " "), document.createTextNode(v)); d.append(p); };
+  row("intencja:", t.intents.slice(0, 3).map(([i, s]) => `${i} ${s.toFixed(2)}`).join(", "));
+  if (t.resolution && t.resolution !== "Standalone" || t.context_notes.length) row("kontekst:", `${t.resolution} ${t.context_notes.join("; ")}`);
+  if (t.gate) row("wyszukiwanie:", `${t.gate.retrieve ? "ON" : "OFF"} — ${t.gate.reason}${t.gate.retrieve ? ` · źródeł: ${t.sources}` : ""}`);
+  if (t.requested > 0) {
+    row("warianty:", `zamówione ${t.requested} · wygenerowane ${t.generated} · unikalne ${t.unique} · duplikaty ${t.duplicates} · trudność ${t.difficulty.toFixed(1)}`);
+    for (const x of t.ranking.slice(0, 6)) {
+      const p = el("div", "row"); p.title = x.criteria + (x.rejected ? ` · odrzucony: ${x.rejected}` : "");
+      p.append(el("span", x.rejected ? "rej" : "acc", x.rejected ? "✗ " : "✓ "), document.createTextNode(`${x.index + 1} · ocena ${x.total >= 0 ? "+" : ""}${x.total.toFixed(2)} · ${x.preview}`));
+      d.append(p);
+    }
+  }
+  for (const s of t.steps) row("∑", s);
+  if (tk.calls > 0) {
+    const per = Math.round(tk.prompt / tk.calls);
+    row("tokeny:", `wygenerowane ${fmt(tk.generated)} (${Math.round(tk.tokens_per_s)} tok/s) · w wybranej odpowiedzi ${tk.answer ? fmt(tk.answer) : "0 (wybrano cytat ze źródła)"} · przeczytane (prompt) ${fmt(tk.prompt)}` +
+        (tk.context_window ? ` · kontekst ${fmt(per)}/${fmt(tk.context_window)} (${Math.round(100 * per / tk.context_window)}%)` : "") +
+        (tk.calls > 1 ? ` · wywołań modelu ${tk.calls}` : ""));
+  } else row("tokeny:", "0 — model nie był używany");
+  if (t.choice) row("wybór:", t.choice);
+  row("pewność:", `${r.confidence.level} — ${r.confidence.reasons.join("; ")}`);
+  if (t.timings.length) row("czas:", t.timings.map(([k, v]) => `${k} ${v.toFixed(1)} ms`).join(" · "));
+  box.textContent = ""; box.append(d);
+}
+
+function renderDone(b, r) {
+  b.live.textContent = "";
+  renderTrace(b.trace, r);
+  if (r.code) {
+    const intro = r.text.split("\n")[0];
+    b.bubble.textContent = intro.startsWith("Nie udało") ? intro : "";
+    const c = r.code;
+    b.extra.append(el("div", "codehead", `${c.language} · ${c.checked ? (c.syntax_ok ? "składnia OK" : `błędy składni: ${c.error_nodes}`) : "składnia niesprawdzona"} · kod nie był uruchamiany`),
+                   el("pre", "code", c.code));
+  } else {
+    b.bubble.textContent = r.text;
+    if (r.plain_tool) b.bubble.classList.add("tool");
+  }
+  if (r.sources.length) {
+    const s = el("div", "sources");
+    r.sources.forEach((h, i) => {
+      const d = el("details"); const sm = el("summary", null, `[${i + 1}] ${h.title}`);
+      const body = el("div", "src", h.text + (h.url ? `\n${h.url}` : "") + (h.license ? ` · ${h.license}` : ""));
+      d.append(sm, body); s.append(d);
+    });
+    b.extra.append(s);
+  }
+  const tk = r.tokens;
+  const tok = el("span", "tok", tk.calls > 0 ? `wygenerowane ${fmt(tk.generated)} tok · ${Math.round(tk.tokens_per_s)} tok/s` : "0 tok (bez modelu)");
+  tok.title = tk.calls > 0 ? `Tokeny napisane przez model (wszystkie warianty, liczone przy próbkowaniu). W wybranej odpowiedzi: ${fmt(tk.answer)}. Przeczytane z promptu: ${fmt(tk.prompt)}.` : "odpowiedź bez modelu (narzędzie)";
+  b.meta.append(el("span", null, `${r.seconds.toFixed(1)} s`), el("span", null, `effort ${r.effort}`), el("span", null, r.route),
+                el("span", "conf-" + r.confidence.level, `pewność ${r.confidence.level}`), tok);
+  setSession(r.session_tokens);
+  scroll();
+}
+
+async function ask(text) {
+  busy = true; $("send").disabled = true;
+  addUser(text);
+  const b = addBot();
+  b.live.textContent = "…";
+  let liveTok = 0;
+  try {
+    const res = await fetch("/api/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = "", cur = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        const ev = JSON.parse(line);
+        if (ev.type === "stage") b.live.textContent = `… ${ev.stage || ev.text}`;
+        else if (ev.type === "start") { cur = ""; }
+        else if (ev.type === "token") { cur += ev.t; liveTok++; b.live.textContent = `✎ wariant ${ev.i + 1} · wygenerowane ${liveTok} tok · ${cur.slice(-160)}`; scroll(); }
+        else if (ev.type === "done") renderDone(b, ev);
+      }
+    }
+  } catch (e) {
+    b.live.textContent = ""; b.bubble.textContent = `Błąd połączenia z serwerem AETHER: ${e.message}`; b.bubble.classList.add("conf-LOW");
+  } finally {
+    busy = false; $("send").disabled = false; $("input").focus();
+  }
+}
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const t = $("input").value.trim();
+  if (!t || busy) return;
+  $("input").value = ""; $("input").style.height = "";
+  ask(t);
+});
+$("input").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("form").requestSubmit(); } });
+$("input").addEventListener("input", (e) => { e.target.style.height = "auto"; e.target.style.height = e.target.scrollHeight + "px"; });
+$("effort").addEventListener("change", async (e) => {
+  await fetch("/api/effort", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ effort: e.target.value }) });
+  const o = e.target.selectedOptions[0]; $("hint").textContent = o?.title || "";
+});
+$("showTrace").addEventListener("change", (e) => document.querySelectorAll("details.trace").forEach(d => d.open = e.target.checked));
+$("newBtn").addEventListener("click", async () => {
+  await fetch("/api/new", { method: "POST" });
+  $("msgs").textContent = ""; $("msgs").append(el("p", "empty", "Nowa rozmowa. Zapamiętane fakty zostają."));
+});
+loadStatus();
+</script>
+</body>
+</html>

@@ -14,3 +14,4 @@ pub mod confidence;
 pub mod memory;
 pub mod config;
 pub mod assistant;
+pub mod clean;

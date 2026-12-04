@@ -7,6 +7,7 @@ keeps latest.pt (full state) and best.pt (best validation loss).
 from __future__ import annotations
 
 import json
+import contextlib
 import math
 import shutil
 import signal
@@ -44,6 +45,7 @@ class TrainConfig:
     seed: int = 1337
     killswitch_file: str | None = None
     sample_prompt: str = "Polska jest"
+    compile: bool = False               # torch.compile the model (faster on a long run, ~1 min warm-up)
 
 
 class TokenData:
@@ -69,19 +71,27 @@ def lr_at(step: int, c: TrainConfig) -> float:
     return c.min_lr + 0.5 * (c.lr - c.min_lr) * (1 + math.cos(math.pi * progress))
 
 
+def autocast(device: str):
+    """bf16 mixed precision where the GPU supports it (Ampere and newer); fp32 otherwise (e.g. Pascal)."""
+    use = device == "cuda" and torch.cuda.is_bf16_supported()
+    return torch.autocast("cuda", dtype=torch.bfloat16, enabled=use) if device == "cuda" else contextlib.nullcontext()
+
+
 def make_optimizer(model: AetherLM, c: TrainConfig) -> torch.optim.Optimizer:
     decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
     no_decay = [p for n, p in model.named_parameters() if p.dim() < 2]
     return torch.optim.AdamW([{"params": decay, "weight_decay": c.weight_decay},
                               {"params": no_decay, "weight_decay": 0.0}],
-                             lr=c.lr, betas=(0.9, c.beta2), eps=1e-8)
+                             lr=c.lr, betas=(0.9, c.beta2), eps=1e-8,
+                             fused=next(model.parameters()).is_cuda)
 
 
 @torch.no_grad()
 def evaluate(model: AetherLM, data: TokenData, c: TrainConfig, T: int, device: str) -> float:
     model.eval()
     rng = np.random.default_rng(0)  # same batches every time, so values are comparable
-    losses = [model(*data.batch(c.batch_size, T, rng, device))[1].item() for _ in range(c.eval_batches)]
+    with autocast(device):
+        losses = [model(*data.batch(c.batch_size, T, rng, device))[1].item() for _ in range(c.eval_batches)]
     model.train()
     return float(np.mean(losses))
 
@@ -113,6 +123,9 @@ def train(c: TrainConfig, log=print) -> dict:
     T = c.seq_len or mcfg.max_seq_len
 
     torch.manual_seed(c.seed)
+    if device == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     model = AetherLM(mcfg).to(device)
     opt = make_optimizer(model, c)
     step, tokens_seen, best_val, elapsed_before = 0, 0, float("inf"), 0.0
@@ -122,6 +135,7 @@ def train(c: TrainConfig, log=print) -> dict:
         step, tokens_seen, best_val = ckpt["step"], ckpt["tokens_seen"], ckpt["best_val"]
         elapsed_before = ckpt.get("elapsed", 0.0)
         log(f"wznowiono od kroku {step}")
+    fwd = torch.compile(model) if c.compile and device == "cuda" else model
     rng = np.random.default_rng(c.seed + step)
 
     n_params = model.num_params()
@@ -162,7 +176,8 @@ def train(c: TrainConfig, log=print) -> dict:
             loss_sum = 0.0
             for _ in range(c.grad_accum):
                 x, y = train_data.batch(c.batch_size, T, rng, device)
-                _, loss = model(x, y)
+                with autocast(device):
+                    _, loss = fwd(x, y)
                 (loss / c.grad_accum).backward()
                 loss_sum += loss.item()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), c.grad_clip).item()

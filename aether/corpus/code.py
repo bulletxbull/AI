@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 import tarfile
 import time
 from pathlib import Path, PurePosixPath
@@ -48,6 +50,34 @@ DEFAULT_REPOS = [
     "spf13/cobra", "gin-gonic/gin", "junegunn/fzf",
 ]
 
+# Second, larger set for the 100M model (license re-checked at download time; copyleft/unknown is skipped).
+EXTRA_REPOS = [
+    # Python
+    "pydantic/pydantic", "fastapi/typer", "aio-libs/aiohttp", "scrapy/scrapy", "pallets/werkzeug",
+    "sqlalchemy/sqlalchemy", "scipy/scipy", "more-itertools/more-itertools", "python-poetry/poetry",
+    "tornadoweb/tornado", "celery/celery", "marshmallow-code/marshmallow", "pypa/pip", "httpie/cli",
+    "boto/boto3", "encode/starlette", "encode/uvicorn", "pallets/itsdangerous", "pyca/cryptography",
+    "dateutil/dateutil", "keon/algorithms", "TheAlgorithms/Python", "geekcomputers/Python",
+    # Rust
+    "rust-lang/rust-analyzer", "alacritty/alacritty", "nushell/nushell", "BurntSushi/xsv", "image-rs/image",
+    "tauri-apps/tauri", "denoland/deno", "launchbadge/sqlx", "seanmonstar/reqwest", "tokio-rs/axum",
+    "rust-lang/cargo", "rust-random/rand", "crossbeam-rs/crossbeam", "starship/starship", "eza-community/eza",
+    "astral-sh/ruff", "TheAlgorithms/Rust", "rust-lang/rustlings", "rust-lang/book",
+    # C / C++
+    "google/googletest", "catchorg/Catch2", "jqlang/jq", "tmux/tmux", "h2o/h2o", "DaveGamble/cJSON",
+    "antirez/kilo", "ocornut/imgui", "glfw/glfw", "google/flatbuffers", "abseil/abseil-cpp", "microsoft/STL",
+    "TheAlgorithms/C", "TheAlgorithms/C-Plus-Plus", "libgit2/libgit2", "google/re2", "simdjson/simdjson",
+    # JavaScript / TypeScript
+    "facebook/react", "denoland/std", "date-fns/date-fns", "chalk/chalk", "mrdoob/three.js", "d3/d3",
+    "prettier/prettier", "webpack/webpack", "vitejs/vite", "jquery/jquery", "markedjs/marked", "nodejs/undici",
+    "TheAlgorithms/JavaScript", "trekhleb/javascript-algorithms", "microsoft/TypeScript",
+    # Go
+    "golang/go", "prometheus/prometheus", "gohugoio/hugo", "caddyserver/caddy", "charmbracelet/bubbletea",
+    "go-chi/chi", "stretchr/testify", "spf13/viper", "urfave/cli", "TheAlgorithms/Go",
+    # Java
+    "google/guava", "square/okhttp", "google/gson", "apache/commons-lang", "TheAlgorithms/Java",
+]
+
 
 COPYLEFT_MARKERS = ("GNU GENERAL PUBLIC LICENSE", "GNU LESSER GENERAL PUBLIC", "GNU AFFERO", "Mozilla Public License",
                     "Server Side Public License", "Business Source License", "Commons Clause")
@@ -75,10 +105,19 @@ def license_from_text(text: str) -> str | None:
     return None
 
 
+def _github_repo(repo: str) -> dict:
+    """Repository metadata. Uses the logged-in `gh` CLI when available (5000 requests/h instead of 60)."""
+    if shutil.which("gh"):
+        r = subprocess.run(["gh", "api", f"repos/{repo}"], capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            return json.loads(r.stdout)
+    with _get(f"https://api.github.com/repos/{repo}", {"Accept": "application/vnd.github+json"}) as r:
+        return json.load(r)
+
+
 def repo_license(repo: str) -> str | None:
     """SPDX id from the GitHub API; if GitHub cannot classify it, read the LICENSE file ourselves."""
-    with _get(f"https://api.github.com/repos/{repo}", {"Accept": "application/vnd.github+json"}) as r:
-        data = json.load(r)
+    data = _github_repo(repo)
     spdx = (data.get("license") or {}).get("spdx_id")
     if spdx in PERMISSIVE:
         return spdx
@@ -145,7 +184,7 @@ def fetch_repo(repo: str, license_id: str, seen: set[bytes], f, max_files: int =
     return stats
 
 
-def fetch_code(out: Path, repos: list[str] | None = None, log=print) -> dict:
+def fetch_code(out: Path, repos: list[str] | None = None, log=print, max_files: int = 20_000) -> dict:
     """Resumable: repositories already present in `out` are skipped."""
     out.parent.mkdir(parents=True, exist_ok=True)
     done, seen = set(), set()
@@ -166,7 +205,7 @@ def fetch_code(out: Path, repos: list[str] | None = None, log=print) -> dict:
                     log(f"  pominięto {repo}: licencja {lic} nie jest na liście permisywnych")
                     continue
                 t = time.time()
-                s = fetch_repo(repo, lic, seen, f)
+                s = fetch_repo(repo, lic, seen, f, max_files)
                 f.flush()
             except Exception as e:
                 total["errors"].append(f"{repo}: {type(e).__name__}: {e}")

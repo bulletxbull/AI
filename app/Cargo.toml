@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 aether-native = { path = "../native", default-features = false }
+rayon = "1"
 regex = "1"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustyline = "19.0.0"

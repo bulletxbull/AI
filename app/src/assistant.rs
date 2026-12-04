@@ -77,6 +77,35 @@ pub struct Trace {
     pub choice: String,
     pub steps: Vec<String>,
     pub timings: Vec<(&'static str, f64)>,
+    pub tokens: TokenUsage,
+}
+
+/// How many tokens the model used for one answer (0 everywhere = no model call, e.g. calculator).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokenUsage {
+    /// prompt tokens read by the model (each generation call counted)
+    pub prompt: usize,
+    /// tokens written across all variants, including duplicates and retries
+    pub generated: usize,
+    /// tokens of the chosen answer (0 when a source quote or a tool won)
+    pub answer: usize,
+    /// model context window
+    pub context_window: usize,
+    /// number of generation calls (1, or 2 after a retry)
+    pub calls: usize,
+    /// time the model spent writing tokens / reading the prompt, ms
+    pub decode_ms: f64,
+    pub prefill_ms: f64,
+}
+
+impl TokenUsage {
+    pub fn total(&self) -> usize {
+        self.prompt + self.generated
+    }
+    /// generated tokens per second of decoding
+    pub fn tokens_per_s(&self) -> f64 {
+        if self.decode_ms > 0.0 { self.generated as f64 / (self.decode_ms / 1e3) } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -349,6 +378,9 @@ impl Assistant {
             on(Event::CandidateDone(current));
         }
         trace.generated = report.generated;
+        trace.tokens = TokenUsage { prompt: report.prompt_tokens, generated: report.generated_tokens, answer: 0,
+                                    context_window: report.context_window, calls: 1,
+                                    decode_ms: report.decode_ms, prefill_ms: report.prefill_ms };
         trace.unique = report.candidates.len();
         trace.duplicates = report.duplicates;
         if report.stopped_by_deadline {
@@ -389,6 +421,11 @@ impl Assistant {
                 }
             }
             trace.generated += extra.generated;
+            trace.tokens.prompt += extra.prompt_tokens;
+            trace.tokens.generated += extra.generated_tokens;
+            trace.tokens.calls += 1;
+            trace.tokens.decode_ms += extra.decode_ms;
+            trace.tokens.prefill_ms += extra.prefill_ms;
             trace.steps.push(format!("wszystkie warianty słabe — ponowna próba: +{} nowych", cands.len() - before));
             ranked = rank::rank(task, &cands, &ctx);
         }
@@ -406,6 +443,7 @@ impl Assistant {
             Some(b) => (cands[b.index].text.clone(), b.code.clone(), b.support, b.criteria.compliance, b.criteria.clarity, b.criteria.relevance),
             None => (String::new(), None, None, 0.0, 0.0, 0.0),
         };
+        trace.tokens.answer = best.map(|b| cands[b.index].tokens).unwrap_or(0);
         let bad_numbers = best.map(|b| b.unsupported_numbers.clone()).unwrap_or_default();
         if !bad_numbers.is_empty() {
             trace.steps.push(format!("liczby spoza źródeł w wybranej odpowiedzi: {}", bad_numbers.join(", ")));

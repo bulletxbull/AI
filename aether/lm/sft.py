@@ -19,7 +19,7 @@ import torch
 
 from .model import AetherLM, ModelConfig
 from .tokenizer import Tokenizer
-from .train import make_optimizer
+from .train import autocast, make_optimizer
 
 
 @dataclass
@@ -165,7 +165,8 @@ def train_sft(c: SFTConfig, log=print) -> dict:
                 for g in opt.param_groups:
                     g["lr"] = lr_at(step)
                 x, y = make_batch(batch, pad, device)
-                _, loss = model(x, y)
+                with autocast(device):
+                    _, loss = model(x, y)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), c.grad_clip)
