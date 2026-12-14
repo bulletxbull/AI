@@ -31,6 +31,8 @@ pub enum Route {
     Memorised,
     Research,
     Model { retrieval: bool },
+    /// Execution Environment: generated, compiled and tested in the sandbox
+    CodeLoop { verified: bool },
     NoModel,
 }
 
@@ -45,6 +47,8 @@ impl Route {
             Route::Research => "research (brak internetu)",
             Route::Model { retrieval: true } => "model + indeks wiedzy",
             Route::Model { retrieval: false } => "model",
+            Route::CodeLoop { verified: true } => "model + testy w piaskownicy",
+            Route::CodeLoop { verified: false } => "model + piaskownica (niezweryfikowane)",
             Route::NoModel => "brak modelu",
         }
     }
@@ -61,6 +65,9 @@ pub struct RankRow {
 
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
+    /// tokens of the chosen answer / of all generated candidates (for tok/s statistics)
+    pub chosen_tokens: usize,
+    pub total_tokens: usize,
     pub intents: Vec<(String, f32)>,
     pub reasons: Vec<String>,
     pub resolution: String,
@@ -91,6 +98,8 @@ pub struct Response {
     pub unfulfilled: bool,
     /// the chosen answer is a quotation from source [n] (Knowledge Engine), not model text
     pub quoted_source: Option<usize>,
+    /// structured message components (see `protocol`), e.g. code-loop test results
+    pub components: Vec<serde_json::Value>,
 }
 
 pub enum Event<'a> {
@@ -106,6 +115,10 @@ pub struct Assistant {
     pub memory: Option<MemoryDb>,
     pub state: ConversationState,
     pub effort: Level,
+    /// Execution Environment (sandbox, toolchains, workspace); None = code is only parsed, never run
+    pub exec: Option<crate::exec::ExecEnv>,
+    /// FASTMODE: one candidate, no retries, no verification rounds — reported in the trace
+    pub fast: bool,
 }
 
 /// System message with facts — the same format the chat model was fine-tuned on.
@@ -134,7 +147,7 @@ impl Assistant {
         if let Some(m) = &memory {
             state.facts = m.load_facts();
         }
-        Assistant { generator, knowledge, memory, state, effort }
+        Assistant { generator, knowledge, memory, state, effort, exec: None, fast: false }
     }
 
     fn done(&mut self, msg: &str, text: String, route: Route, conf: Confidence, cls: &Classification,
@@ -144,12 +157,12 @@ impl Assistant {
             let _ = m.record_exchange(msg, &text, cls.primary.name(), self.effort.name());
         }
         trace.timings.push(("razem", ms(t0)));
-        Response { text, route, confidence: conf, sources: vec![], code: None, trace, unfulfilled: false, quoted_source: None }
+        Response { text, route, confidence: conf, sources: vec![], code: None, trace, unfulfilled: false, quoted_source: None, components: vec![] }
     }
 
     pub fn respond(&mut self, msg: &str, on: &mut dyn FnMut(Event)) -> Response {
         let t0 = Instant::now();
-        let profile = self.effort.profile();
+        let profile = if self.fast { effort::fastmode(self.effort.profile()) } else { self.effort.profile() };
         let deadline = t0 + Duration::from_millis(profile.time_budget_ms);
         let mut trace = Trace::default();
 
@@ -310,6 +323,13 @@ impl Assistant {
         if code_task && resolved.task.as_ref().is_some_and(|t| t.language.is_none()) {
             trace.steps.push("język nie podany — przyjmuję Python".into());
         }
+        // Execution Environment: write → compile → test → fix, instead of judging code by its look
+        if code_task && self.exec.as_ref().is_some_and(|e| e.sandbox.available()) {
+            let lang = language.as_deref().and_then(crate::exec::toolchain::Language::parse);
+            if let Some(lang) = lang {
+                return self.code_loop(msg, lang, &cls, &resolved, &profile, trace, t0, on);
+            }
+        }
         let history: Vec<(String, String)> = {
             let k = if matches!(task, TaskType::SmallTalk) { 1 } else { 2 };
             self.state.turns.iter().rev().skip(1).take(k).rev().map(|t| (t.user.clone(), t.answer.clone())).collect()
@@ -401,6 +421,10 @@ impl Assistant {
         }).collect();
         trace.timings.push(("ranking", ms(t)));
         let best = ranked.first();
+        if let Some(b) = best {
+            trace.chosen_tokens = cands[b.index].tokens;
+        }
+        trace.total_tokens = cands.iter().map(|c| c.tokens).sum();
         let all_rejected = best.is_none_or(|b| b.rejected.is_some());
         let (mut text, code, support, compliance, clarity, relevance) = match best {
             Some(b) => (cands[b.index].text.clone(), b.code.clone(), b.support, b.criteria.compliance, b.criteria.clarity, b.criteria.relevance),
@@ -446,6 +470,159 @@ impl Assistant {
         }
         trace.timings.push(("razem", ms(t0)));
         Response { text, route: Route::Model { retrieval: decision.retrieve }, confidence: conf, sources: hits, code, trace,
-                   unfulfilled: all_rejected, quoted_source }
+                   unfulfilled: all_rejected, quoted_source, components: vec![] }
+    }
+}
+
+impl Assistant {
+    /// The Code Testing Loop with the language model as the code source. Confidence comes from test
+    /// results: HIGH only when independent tests passed in the sandbox.
+    #[allow(clippy::too_many_arguments)]
+    fn code_loop(&mut self, msg: &str, lang: crate::exec::toolchain::Language, cls: &Classification, resolved: &crate::context::Resolved,
+                 profile: &effort::Profile, mut trace: Trace, t0: Instant, on: &mut dyn FnMut(Event)) -> Response {
+        use crate::exec::coder::{Budget, Coder, CoderEvent, ModelSource, Verification};
+        let env = self.exec.as_ref().unwrap();
+        let work_root = match env.workspace.scratch("kod") {
+            Ok(d) => d,
+            Err(e) => {
+                let text = format!("Nie mogę przygotować katalogu zadania: {e}");
+                let conf = Confidence { level: crate::confidence::Level::Unknown, reasons: vec![text.clone()] };
+                return self.done(msg, text, Route::CodeLoop { verified: false }, conf, cls, resolved, None, trace, t0);
+            }
+        };
+        let coder = Coder { sandbox: &env.sandbox, toolchains: &env.toolchains, work_root };
+        let budget = Budget::from_effort(profile);
+        let generator = self.generator.as_mut().unwrap();
+        let mut source = ModelSource { generator: generator.as_mut(), max_tokens: profile.max_new_tokens };
+        on(Event::Stage(&format!("pętla kodu: {} · do {} prób × {} wariantów", lang.name(), budget.max_attempts, budget.candidates_per_attempt)));
+        // task memory: the task survives a closed session (plan, result, files)
+        let task_id = self.memory.as_ref().and_then(|m| m.data().create_task(&resolved.instruction, m.project.get(), &serde_json::json!({})).ok());
+        let out = coder.solve(&mut source, &resolved.instruction, lang, &budget, &mut |e| match e {
+            CoderEvent::Plan(p) => {
+                let last = p.steps.iter().rev().find(|s| s.status != crate::exec::planner::StepStatus::Pending).map(|s| s.title.clone()).unwrap_or_default();
+                on(Event::Stage(&format!("plan: {last}")));
+            }
+            CoderEvent::Candidate { attempt, index, total, summary } => on(Event::Stage(&format!("próba {attempt}, wariant {index}/{total}: {summary}"))),
+        });
+        // save the result into the active project — only code that passed its checks
+        let mut saved = None;
+        let usable = matches!(out.verification, Verification::Verified { .. } | Verification::RanOnly { ran_ok: true, .. });
+        if let (Some(code), Some(m), true) = (&out.code, &self.memory, usable) {
+            if let Some(pid) = m.project.get() {
+                if let Ok(p) = m.data().project(pid) {
+                    let rel = format!("{}/{}", p.workspace_path, lang.source_file());
+                    if env.workspace.write(&rel, code).is_ok() {
+                        let _ = m.data().sync_project_files(&env.workspace, pid);
+                        saved = Some(format!("{}/{}", p.name, lang.source_file()));
+                    }
+                }
+            }
+        }
+        if let (Some(tid), Some(m)) = (task_id, &self.memory) {
+            let ok = matches!(out.verification, Verification::Verified { .. } | Verification::RanOnly { ran_ok: true, .. });
+            let _ = m.data().update_task(tid, if ok { "done" } else { "failed" }, &serde_json::to_value(&out.plan).unwrap_or_default(),
+                &serde_json::json!({"language": lang.name(), "code": out.code, "status": out.status_line(), "attempts": out.attempts.len(),
+                                    "dir": out.dir.as_ref().map(|d| env.workspace.display(d))}), false);
+        }
+        trace.steps.push(format!("pętla kodu ({} ms): testy {} ({}), prób {}", out.elapsed_ms, out.tests.len(),
+                                 out.concept.unwrap_or("brak biblioteki — tylko uruchomienie"), out.attempts.len()));
+        trace.steps.extend(out.plan.render().lines().map(|l| format!("  {l}")));
+        trace.generated = out.attempts.iter().map(|a| a.evaluations.len()).sum();
+        trace.unique = trace.generated;
+        trace.requested = budget.candidates_per_attempt * budget.max_attempts;
+        let verified = matches!(out.verification, Verification::Verified { .. });
+        let (level, reason) = match &out.verification {
+            Verification::Verified { tests } => (crate::confidence::Level::High, format!("kod przeszedł {tests} niezależnych testów w piaskownicy (kompilacja + uruchomienie)")),
+            Verification::RanOnly { ran_ok: true, .. } => (crate::confidence::Level::Medium, "kod się kompiluje i uruchamia, ale brak niezależnych testów — poprawność niesprawdzona".into()),
+            Verification::EnvironmentMissing(m) => (crate::confidence::Level::Unknown, format!("nie można sprawdzić: {m}")),
+            other => (crate::confidence::Level::Low, match other {
+                Verification::Partial { passed, total } => format!("przechodzi tylko {passed} z {total} testów"),
+                _ => out.status_line(),
+            }),
+        };
+        let mut text = String::new();
+        if let Some(code) = &out.code {
+            text.push_str(&format!("```{}\n{}\n```\n", lang.name().to_lowercase(), code.trim_end()));
+        }
+        text.push_str(&out.status_line());
+        if let Some(best) = out.best() {
+            if let Some(t) = &best.tests {
+                for (case, o) in out.tests.iter().zip(t.outcomes.iter()).take(8) {
+                    text.push_str(&format!("\n  {} {} — {}{}", if o.passed { "✔" } else { "✘" }, o.name, case.describe(),
+                                           if o.passed { String::new() } else { format!(": {}", o.detail) }));
+                }
+            }
+        }
+        if let Some(s) = &saved {
+            text.push_str(&format!("\nZapisano w projekcie: {s}"));
+        } else if let Some(d) = &out.dir {
+            text.push_str(&format!("\nPliki zadania: workspace/{}", env.workspace.display(d)));
+        }
+        let code_report = out.code.as_ref().map(|c| CodeReport {
+            language: lang.name().into(), code: c.clone(), checked: true,
+            syntax_ok: !matches!(&out.verification, Verification::Failed(d) if d.kind == crate::exec::analyze::FailureKind::CompileError),
+            error_nodes: 0, lines: c.lines().count(), code_likeness: 1.0,
+        });
+        let conf = Confidence { level, reasons: vec![reason] };
+        let artifact = out.code.clone();
+        self.state.finish(msg, &text, cls, resolved, None, artifact, verified, Some(format!("kod: {}", resolved.instruction)));
+        if let Some(m) = &self.memory {
+            let _ = m.record_exchange(msg, &text, cls.primary.name(), self.effort.name());
+        }
+        trace.timings.push(("pętla kodu", out.elapsed_ms as f64));
+        trace.timings.push(("razem", ms(t0)));
+        let unfulfilled = !verified && !matches!(out.verification, Verification::RanOnly { ran_ok: true, .. });
+        // structured components for the web UI (same information as `text`)
+        let mut components = vec![];
+        if let Some(code) = &out.code {
+            components.push(serde_json::json!({"type": "code", "language": lang.name(), "filename": lang.source_file(), "code": code}));
+        }
+        let ran_ok = matches!(out.verification, Verification::RanOnly { ran_ok: true, .. });
+        components.push(serde_json::json!({"type": "status", "status": if verified { "success" } else if ran_ok { "warning" } else { "error" }, "text": out.status_line()}));
+        if let Some(t) = out.best().and_then(|b| b.tests.as_ref()) {
+            let items: Vec<serde_json::Value> = out.tests.iter().zip(t.outcomes.iter()).map(|(c, o)| serde_json::json!({
+                "name": o.name, "passed": o.passed, "case": c.describe(), "detail": if o.passed { String::new() } else { o.detail.clone() }})).collect();
+            components.push(serde_json::json!({"type": "tests", "passed": t.passed(), "total": t.outcomes.len(), "items": items}));
+        }
+        components.push(serde_json::json!({"type": "steps", "title": "Plan i przebieg zadania", "collapsed": true,
+            "items": out.plan.steps.iter().map(|s| serde_json::json!({"title": s.title, "status": format!("{:?}", s.status).to_lowercase(), "note": s.note})).collect::<Vec<_>>()}));
+        if let Some(s) = &saved {
+            components.push(serde_json::json!({"type": "file", "path": s, "note": "zapisano w aktywnym projekcie"}));
+        }
+        Response { text, route: Route::CodeLoop { verified }, confidence: conf, sources: vec![], code: code_report, trace, unfulfilled, quoted_source: None, components }
+    }
+}
+
+/// Result of [`Assistant::continue_answer`].
+pub struct Continuation {
+    /// the new text exactly as generated (to be appended to the partial answer)
+    pub added: String,
+    pub tokens: usize,
+    pub generation_ms: f64,
+}
+
+impl Assistant {
+    /// Continue an answer that was cut off (Stop button or token limit): the model receives the
+    /// conversation frame and the partial answer, and writes on from its last token. One candidate,
+    /// no ranking — the continuation is the model's own text and is labelled as such by the caller.
+    pub fn continue_answer(&mut self, user: &str, partial: &str, history: Vec<(String, String)>, on: &mut dyn FnMut(Event)) -> Option<Continuation> {
+        let profile = self.effort.profile();
+        let g = self.generator.as_mut()?;
+        let req = GenRequest {
+            prompt: Prompt::Continue { history, user: user.to_string(), partial: partial.to_string() },
+            n: 1, regen: 0, temperature: 0.7, two_temperatures: false, max_tokens: profile.max_new_tokens,
+            deadline: Instant::now() + Duration::from_millis(profile.time_budget_ms),
+        };
+        on(Event::Stage("kontynuuję przerwaną odpowiedź od jej ostatniego słowa"));
+        let t = Instant::now();
+        let mut added = String::new();
+        on(Event::CandidateStart(0));
+        let rep = g.generate(&req, &mut |i, piece| {
+            added.push_str(piece);
+            on(Event::CandidateToken(i, piece));
+        });
+        on(Event::CandidateDone(0));
+        let tokens = rep.candidates.first().map(|c| c.tokens).unwrap_or(0);
+        Some(Continuation { added, tokens, generation_ms: t.elapsed().as_secs_f64() * 1000.0 })
     }
 }

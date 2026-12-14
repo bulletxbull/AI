@@ -155,3 +155,10 @@ mod tests {
         assert!(candidates_for(&Level::Ultra.profile(), d) >= 6);
     }
 }
+
+/// FASTMODE: the same level, but one candidate, no regeneration, no verification passes and no second
+/// search — the answer comes faster and the trace says reasoning was limited.
+pub fn fastmode(p: Profile) -> Profile {
+    Profile { candidates: 1, regen: 0, verify: 0, expand_search: false, two_temperatures: false,
+              facts: p.facts.min(2), time_budget_ms: p.time_budget_ms.min(3000), ..p }
+}

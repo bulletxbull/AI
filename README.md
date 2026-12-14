@@ -8,6 +8,22 @@ Autonomiczna, samoucząca się, lokalna AI z **własnym modelem językowym treno
 
 **AETHER 2.0:** `AIM` to terminal w Ruście (`app/`, `target/release/aim`). Kolejne kroki: intencja, kontekst rozmowy, bramka wyszukiwania, narzędzia (kalkulator, solver logiczny, fakty z rozmowy, cytaty ze źródeł), warianty modelu oceniane według 7 kryteriów i pewność HIGH/MEDIUM/LOW/UNKNOWN. `/diag` pokazuje pełny przebieg. Opis i wyniki: `docs/raport-naprawa-rozumowania.md`. Budowa: `cargo build --release -p aether-app`, testy: `cargo test --release -p aether-app`.
 
+## Interfejs WWW i API
+
+```bash
+target/release/aether_server --allow-register   # http://127.0.0.1:8787/ (tylko lokalnie)
+```
+
+- **Strona:** czat w przeglądarce z historią rozmów, strumieniowaniem odpowiedzi token po tokenie, przyciskiem Stop, poziomami rozumowania, Fastmode, Markdown, wzorami, komponentami i rozpoznawaniem mowy (gdy jest whisper.cpp). Opis: [docs/raport-interfejs-web.md](docs/raport-interfejs-web.md).
+- **API:** wspólne dla CLI i WWW. Opis: [docs/API.md](docs/API.md).
+
+## Środowisko wykonawcze i osobista baza
+
+- **Kod:** AETHER pisze kod, kompiluje go i testuje w piaskownicy (bubblewrap + cgroup), a przy błędzie poprawia.
+- **Konta:** każdy użytkownik ma własny workspace, projekty, zadania do wznowienia i pamięć w osobistej bazie.
+- **AIM:** polecenia `/terminal`, `/projekt`, `/zadania`, `/eksport`, `/kopia`.
+- **Raport:** [docs/raport-srodowisko-wykonawcze.md](docs/raport-srodowisko-wykonawcze.md).
+
 Poniżej opis poprzedniej wersji (Python), zachowany do czasu migracji treningu.
 
 ```bash
@@ -35,6 +51,17 @@ Pogawędka nie korzysta z encyklopedii. Gdy model jest bardzo niepewny, AETHER m
 Czy to pomaga, mierzy `python -m aether.eval.reasoning_gain` (prawdopodobieństwo poprawnej odpowiedzi z faktami i bez nich). Indeks wiedzy buduje `python -m aether.lm knowledge`.
 
 `AIM` używa własnego silnika inferencji w Ruście (`native/src/infer.rs`), bez PyTorcha: start ~0,5 s, ~560 tokenów/s na CPU. Po nowym checkpoincie wagi są automatycznie eksportowane do formatu `.aew`. Komenda leży w `~/.local/bin/AIM`.
+
+## Model i dane na nowym komputerze
+
+Wytrenowany model i dane treningowe nie są w kodzie (są za duże dla gita), tylko w wydaniu `dane-v1` na GitHubie:
+
+```bash
+scripts/pobierz-dane.sh model   # model do rozmowy + indeks wiedzy → ~/.aether
+scripts/pobierz-dane.sh         # wszystko: także punkty kontrolne, dataset, SFT i korpus do dalszego treningu
+```
+
+Wymaga `gh` (zalogowanego) i `zstd`. Szczegóły: [docs/TRENING-ARCH.md](docs/TRENING-ARCH.md), punkt 4.
 
 ## Instalacja
 

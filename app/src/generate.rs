@@ -16,6 +16,8 @@ use std::time::Instant;
 pub enum Prompt {
     Chat { system: Option<String>, history: Vec<(String, String)>, user: String },
     Code { language: String, instruction: String, base: Option<String> },
+    /// The answer `partial` was cut off (Stop, token limit): the model writes on from its last token.
+    Continue { history: Vec<(String, String)>, user: String, partial: String },
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +51,8 @@ pub trait Generator {
     /// `on_token(candidate index, text piece)` is called while a candidate is being written.
     fn generate(&mut self, req: &GenRequest, on_token: &mut dyn FnMut(usize, &str)) -> GenReport;
     fn description(&self) -> String;
+    /// Install (or clear) a cancellation flag; generators that cannot stop early ignore it.
+    fn set_cancel(&mut self, _flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
 }
 
 fn normalise(s: &str) -> String {
@@ -112,6 +116,8 @@ pub struct LmGenerator {
     pub path: String,
     /// the model was fine-tuned for conversation (stage "sft"): code tasks use the chat frame too
     pub chat_tuned: bool,
+    /// set by the caller to stop generation (the web UI's Stop button); checked at every token
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The "meta" object from an .aew header (step, stage, n_params, …).
@@ -131,7 +137,7 @@ impl LmGenerator {
         let tok = Tokenizer::load(tokenizer_path)?;
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1);
         let chat_tuned = aew_meta(model_path).is_some_and(|m| m["stage"] == "sft");
-        Ok(LmGenerator { model, tok, rng: Rng::new(seed), path: model_path.display().to_string(), chat_tuned })
+        Ok(LmGenerator { model, tok, rng: Rng::new(seed), path: model_path.display().to_string(), chat_tuned, cancel: None })
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -184,6 +190,15 @@ impl LmGenerator {
                     }
                 }
             }
+            Prompt::Continue { history, user, partial } => {
+                let tail = self.tok.encode(partial);
+                // keep the end of the partial answer; the frame before it shrinks first
+                let keep = tail.len().min(limit / 2);
+                let chat = Prompt::Chat { system: None, history: history.clone(), user: user.clone() };
+                let (mut ids, stops) = self.prompt_ids(&chat, max_tokens + keep);
+                ids.extend_from_slice(&tail[tail.len() - keep..]);
+                (ids, stops)
+            }
             Prompt::Code { language, instruction, base } if self.chat_tuned => {
                 // the format of the code examples in the SFT data (app/src/bin/aether_data.rs)
                 let user = match base {
@@ -220,6 +235,10 @@ impl LmGenerator {
 }
 
 impl Generator for LmGenerator {
+    fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.cancel = flag;
+    }
+
     fn description(&self) -> String {
         format!("własny model ({})", self.path)
     }
@@ -232,14 +251,22 @@ impl Generator for LmGenerator {
         if self.model.prefill(&mut base, &ids).is_err() {
             return GenReport::default();
         }
+        let cancel = self.cancel.clone();
+        let cancelled = move || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
         let (model, tok, rng) = (&self.model, &self.tok, &mut self.rng);
         let max_len = model.cfg.max_seq_len;
         collect(req, |i, t, cb| {
+            if cancelled() {
+                return None;
+            }
             let mut st = base.clone();
             let mut out: Vec<u32> = vec![];
             let mut lps = vec![];
             let mut shown = 0usize;
             while out.len() < req.max_tokens && st.pos < max_len {
+                if cancelled() {
+                    break;
+                }
                 let shaped = infer::penalize(&st.logits, &st.recent, penalty);
                 let tk = infer::sample(&shaped, t.max(0.05), 50, 0.95, rng);
                 if stops.contains(&tk) {

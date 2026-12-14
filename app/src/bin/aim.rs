@@ -37,6 +37,11 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/nowa", "nowa rozmowa — AETHER zapomina bieżący wątek (też /new)"),
     ("/historia", "ostatnie wymiany (też /history)"),
     ("/pamiec", "szukaj w pamięci długoterminowej (też /memory)"),
+    ("/terminal", "prawdziwy terminal w Twoim workspace (piaskownica): /terminal help"),
+    ("/projekt", "projekty: lista · nowy <nazwa> · <nazwa> (przełącz) · pliki · archiwizuj · usun"),
+    ("/zadania", "zapisane zadania · /zadania <id> · /zadania wznow <id>"),
+    ("/eksport", "eksport wszystkich Twoich danych do JSON"),
+    ("/kopia", "kopia zapasowa bazy (właściciel)"),
     ("/status", "stan modelu, wiedzy, pamięci i ustawień"),
     ("/wyczysc", "wyczyść ekran (też /clear)"),
     ("/wyjscie", "zakończ (też /exit, /q, Ctrl-D)"),
@@ -222,10 +227,23 @@ fn main() {
         None => (None, format!("{BAD}brak modelu (~/.aether/runs/*/model.aew){R}")),
     };
     let knowledge = Knowledge::open(&home.join("data/knowledge.sqlite3")).ok();
-    let memory = MemoryDb::open(&home.join("data/memory.sqlite3")).ok();
+    let memory = match MemoryDb::open_local(&home) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            eprintln!("  pamięć niedostępna: {e}");
+            None
+        }
+    };
     let restored = memory.as_ref().map(|m| m.recent_exchanges(30.0, 4)).unwrap_or_default();
     let (has_model, has_knowledge, has_memory) = (generator.is_some(), knowledge.is_some(), memory.is_some());
     let mut a = Assistant::new(generator, knowledge, memory, settings.effort());
+    if let Some(m) = &a.memory {
+        match aether::cli::setup_exec(&home, m) {
+            Ok(env) => a.exec = Some(env),
+            Err(e) => eprintln!("  środowisko wykonawcze niedostępne: {e}"),
+        }
+    }
+    let mut wb = a.exec.as_ref().map(|env| aether::cli::workbench(env, a.memory.as_ref()));
     for ex in &restored {
         a.state.record(&ex.user, &ex.answer, aether::intent::Intent::SmallTalk, None);
     }
@@ -265,7 +283,20 @@ fn main() {
             for l in c.code.lines() {
                 println!("  {MUTED}│{R} {TEXT}{l}{R}");
             }
-            println!("  {MUTED}└─ kod nie był uruchamiany{R}");
+            if let Route::CodeLoop { verified } = r.route {
+                // status and test results follow the code block in the response text
+                let after = r.text.rsplit_once("```").map(|(_, t)| t.trim()).unwrap_or("");
+                let mut lines = after.lines();
+                if let Some(status) = lines.next() {
+                    println!("  {MUTED}└─{R} {}{status}{R}", if verified { OK } else if status.starts_with('◐') { WARN } else { BAD });
+                }
+                for l in lines {
+                    let col = if l.trim_start().starts_with('✔') { OK } else if l.trim_start().starts_with('✘') { BAD } else { MUTED };
+                    println!("  {col}{l}{R}");
+                }
+            } else {
+                println!("  {MUTED}└─ kod nie był uruchamiany (piaskownica niedostępna){R}");
+            }
         } else {
             let color = if matches!(r.route, Route::Calculator | Route::LogicSolver | Route::ContextFacts) { OK } else { TEXT };
             println!("{color}{}{R}", wrap(&r.text, 2));
@@ -383,6 +414,17 @@ fn main() {
                 },
                 _ => println!("  {MUTED}ostatnia odpowiedź nie miała źródeł{R}"),
             },
+            "/terminal" => match wb.as_mut() {
+                Some(w) => print_block(&aether::cli::terminal_cmd(&a, w, if arg.is_empty() { "help" } else { &arg })),
+                None => println!("  {BAD}terminal niedostępny{R}"),
+            },
+            "/projekt" => match wb.as_mut() {
+                Some(w) => print_block(&aether::cli::project_cmd(&mut a, w, &arg)),
+                None => println!("  {BAD}workspace niedostępny{R}"),
+            },
+            "/zadania" => print_block(&aether::cli::tasks_cmd(&a, &arg)),
+            "/eksport" => print_block(&aether::cli::export_cmd(&a)),
+            "/kopia" => print_block(&aether::cli::backup_cmd(&home, &a)),
             "/nowa" => {
                 a.state = aether::context::ConversationState { facts: a.state.facts.clone(), ..Default::default() };
                 println!("  {MUTED}nowa rozmowa — bieżący wątek zapomniany (zapamiętane fakty zostają){R}");
@@ -424,7 +466,7 @@ fn main() {
                 println!("  {MUTED}silnik{R}    Rust int8 · wątki {}", std::env::var("RAYON_NUM_THREADS").unwrap_or_default());
                 println!("  {MUTED}effort{R}    {} — {}", a.effort.label(), a.effort.profile().description);
                 println!("  {MUTED}wiedza{R}    {}", if has_knowledge { "indeks Wikipedii" } else { "brak" });
-                println!("  {MUTED}pamięć{R}    {}", if has_memory { "SQLite ~/.aether/data/memory.sqlite3" } else { "brak" });
+                println!("  {MUTED}pamięć{R}    {}", if has_memory { "baza osobista ~/.aether/data/aether.sqlite3" } else { "brak" });
                 println!("  {MUTED}internet{R}  offline (moduł Research niezaimplementowany)");
                 println!("  {MUTED}proces{R}    {}", rss.split_whitespace().skip(1).collect::<Vec<_>>().join(" "));
             }
@@ -453,4 +495,11 @@ fn strip_ansi(s: &str) -> String {
         }
     }
     out
+}
+
+/// Indented multi-line output of a command.
+fn print_block(s: &str) {
+    for l in s.lines() {
+        println!("  {l}");
+    }
 }
